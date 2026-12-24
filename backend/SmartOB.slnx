@@ -1,0 +1,18 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/SmartOB.SharedKernel/SmartOB.SharedKernel.csproj" />
+    <Project Path="src/SmartOB.Infrastructure/SmartOB.Infrastructure.csproj" />
+    <Project Path="src/SmartOB.Api/SmartOB.Api.csproj" />
+  </Folder>
+  <Folder Name="/src/Modules/">
+    <Project Path="src/Modules/SmartOB.Modules.Tenancy/SmartOB.Modules.Tenancy.csproj" />
+    <Project Path="src/Modules/SmartOB.Modules.Identity/SmartOB.Modules.Identity.csproj" />
+    <Project Path="src/Modules/SmartOB.Modules.AiProviders/SmartOB.Modules.AiProviders.csproj" />
+    <Project Path="src/Modules/SmartOB.Modules.Stores/SmartOB.Modules.Stores.csproj" />
+    <Project Path="src/Modules/SmartOB.Modules.Orders/SmartOB.Modules.Orders.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/SmartOB.UnitTests/SmartOB.UnitTests.csproj" />
+    <Project Path="tests/SmartOB.IntegrationTests/SmartOB.IntegrationTests.csproj" />
+  </Folder>
+</Solution>

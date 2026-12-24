@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: smartob
+          POSTGRES_USER: smartob
+          POSTGRES_PASSWORD: smartob_local_pwd
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U smartob -d smartob"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      ConnectionStrings__SmartOB: "Host=localhost;Port=5432;Database=smartob;Username=smartob;Password=smartob_local_pwd"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Restore local dotnet tools
+        run: dotnet tool restore
+      - name: Restore NuGet packages
+        run: dotnet restore SmartOB.slnx
+      - name: Build solution
+        run: dotnet build SmartOB.slnx -c Release --no-restore
+      - name: Run unit & integration tests with coverage
+        run: dotnet test SmartOB.slnx -c Release --no-build --collect:"XPlat Code Coverage" --logger trx --results-directory TestResults
+      - name: Enforce line coverage gate (>= 55%)
+        run: python3 ../infra/scripts/check-coverage.py TestResults --min-line-rate 55
+      - name: Check EF Core migration drift
+        run: dotnet ef migrations has-pending-model-changes --project src/SmartOB.Infrastructure --startup-project src/SmartOB.Api
+      - name: Apply EF Core + RLS migrations to CI Postgres
+        run: dotnet ef database update --project src/SmartOB.Infrastructure --startup-project src/SmartOB.Api
+      - name: Upload test & coverage results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-test-results
+          path: backend/TestResults
+
+  frontend:
+    runs-on: ubuntu-latest
+    env:
+      NG_CLI_ANALYTICS: 'false'
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Run Vitest unit tests
+        run: npx ng test --watch=false
+      - name: Build production Angular bundle
+        run: npx ng build --configuration production

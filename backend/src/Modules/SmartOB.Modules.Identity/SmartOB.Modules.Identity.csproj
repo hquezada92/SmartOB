@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\SmartOB.SharedKernel\SmartOB.SharedKernel.csproj" />
+    <ProjectReference Include="..\..\SmartOB.Infrastructure\SmartOB.Infrastructure.csproj" />
+  </ItemGroup>
+</Project>
