@@ -85,6 +85,7 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddScoped<AiProductLookupRouter>();
         services.AddScoped<IAiProductLookupClient>(sp => sp.GetRequiredService<AiProductLookupRouter>());
         services.AddScoped<IAiProviderHealthClient>(sp => sp.GetRequiredService<AiProductLookupRouter>());
+        services.AddScoped<ICatalogMatchCache, CatalogMatchCacheService>();
         services.AddScoped<IStorePurchaseClient, StorePurchaseClient>();
 
         services.AddHostedService<OutboxProcessorWorker>();

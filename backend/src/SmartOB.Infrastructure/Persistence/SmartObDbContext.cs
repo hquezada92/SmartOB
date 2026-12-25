@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using SmartOB.Infrastructure.Audit;
 using SmartOB.Infrastructure.Identity;
+using SmartOB.Infrastructure.Integrations;
 using SmartOB.Infrastructure.Outbox;
 using SmartOB.SharedKernel.Abstractions;
 using SmartOB.SharedKernel.Domain;
@@ -39,6 +40,7 @@ public sealed class SmartObDbContext : IdentityDbContext<ApplicationUser, Applic
     public DbSet<RefreshToken> RefreshTokens => Set<RefreshToken>();
     public DbSet<AuditLog> AuditLogs => Set<AuditLog>();
     public DbSet<OutboxMessage> OutboxMessages => Set<OutboxMessage>();
+    public DbSet<CatalogMatchCacheEntry> CatalogMatchCacheEntries => Set<CatalogMatchCacheEntry>();
 
     public Guid? CurrentTenantId => _tenantContext.TenantId;
     public bool IgnoreTenantFilter => _tenantContext.IgnoreTenantFilter;
@@ -183,6 +185,19 @@ public sealed class SmartObDbContext : IdentityDbContext<ApplicationUser, Applic
             e.HasIndex(o => new { o.ProcessedAt, o.OccurredAt });
             e.HasIndex(o => new { o.TenantId, o.OccurredAt });
             e.HasQueryFilter(o => IgnoreTenantFilter || (CurrentTenantId != null && o.TenantId == CurrentTenantId));
+        });
+
+        builder.Entity<CatalogMatchCacheEntry>(e =>
+        {
+            e.ToTable("catalog_match_cache");
+            e.HasKey(c => c.Id);
+            e.Property(c => c.CacheKey).HasMaxLength(128).IsRequired();
+            e.Property(c => c.CountryCode).HasMaxLength(8).IsRequired();
+            e.Property(c => c.NormalizedItemText).HasMaxLength(300).IsRequired();
+            e.Property(c => c.SecondaryStrategy).HasMaxLength(32).IsRequired();
+            e.Property(c => c.MatchesJson).IsRequired();
+            e.HasIndex(c => new { c.TenantId, c.CacheKey }).IsUnique();
+            e.HasIndex(c => new { c.TenantId, c.ExpiresAt });
         });
     }
 

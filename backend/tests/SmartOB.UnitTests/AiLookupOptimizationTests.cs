@@ -179,4 +179,43 @@ public sealed class AiLookupOptimizationTests
         selected.Count.ShouldBe(1);
         selected[0].ProductSku.ShouldBe("123456");
     }
+
+    [Fact]
+    public void AiProviderConfig_and_options_default_MaxParallelStores_to_2_and_CacheTtl_to_48h()
+    {
+        var config = new SmartOB.Modules.AiProviders.Domain.AiProviderConfig();
+        config.MaxParallelStores.ShouldBe(2);
+        config.CatalogCacheTtlHours.ShouldBe(48);
+
+        var options = new AiIntegrationOptions();
+        options.MaxParallelStores.ShouldBe(2);
+
+        var snapshot = new ActiveAiProviderSnapshot(Guid.NewGuid(), "Gemini", AiProviderKind.Gemini, null, "gemini-helium", "key");
+        snapshot.MaxParallelStores.ShouldBe(2);
+        snapshot.CatalogCacheTtlHours.ShouldBe(48);
+    }
+
+    [Fact]
+    public void CatalogCacheKeyBuilder_normalizes_order_diacritics_and_isolates_photos_and_store_priorities()
+    {
+        var s1 = new StoreLookupTarget(Guid.Parse("11111111-1111-1111-1111-111111111101"), "Freund", "https://www.freundferreteria.com", "SV", 1, false, false);
+        var s2 = new StoreLookupTarget(Guid.Parse("11111111-1111-1111-1111-111111111102"), "Vidrí", "https://www.vidri.com.sv", "SV", 2, false, false);
+
+        // Diacritics, stop words, punctuation, and word order normalize identically
+        var (k1, norm1) = CatalogCacheKeyBuilder.Build("SV", SecondaryMatchStrategy.Cheapest, [s1, s2], "Codo PVC 1/2 pulgada cédula 40", "de presión", null);
+        var (k2, norm2) = CatalogCacheKeyBuilder.Build("sv", SecondaryMatchStrategy.Cheapest, [s2, s1], "1/2 pulgada cedula 40 codo pvc", "presion", null);
+        k1.ShouldBe(k2);
+        norm1.ShouldBe(norm2);
+
+        // Changing store priority invalidates the key
+        var s1Low = s1 with { LookupPriority = 2 };
+        var s2High = s2 with { LookupPriority = 1 };
+        var (kReordered, _) = CatalogCacheKeyBuilder.Build("SV", SecondaryMatchStrategy.Cheapest, [s1Low, s2High], "Codo PVC 1/2 pulgada cédula 40", "de presión", null);
+        kReordered.ShouldNotBe(k1);
+
+        // Two different photos with the same vague title NEVER collide
+        var (kPhotoA, _) = CatalogCacheKeyBuilder.Build("SV", SecondaryMatchStrategy.Both, [s1, s2], "Lámpara", null, "aaaa1111");
+        var (kPhotoB, _) = CatalogCacheKeyBuilder.Build("SV", SecondaryMatchStrategy.Both, [s1, s2], "Lámpara", null, "bbbb2222");
+        kPhotoA.ShouldNotBe(kPhotoB);
+    }
 }

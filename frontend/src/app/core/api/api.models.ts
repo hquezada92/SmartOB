@@ -55,11 +55,14 @@ export interface CreateStoreRequest {
 
 export interface AiProviderResponse {
   id: string;
+  tenantId: string;
   name: string;
   providerKind: AiProviderKind;
   baseUrl: string | null;
   modelName: string;
   apiKeyHint: string;
+  maxParallelStores: number;
+  catalogCacheTtlHours: number;
   isActive: boolean;
   status: string;
   remainingCredits: number | null;
@@ -76,6 +79,8 @@ export interface CreateAiProviderRequest {
   modelName: string;
   apiKey: string;
   setActive: boolean;
+  maxParallelStores?: number;
+  catalogCacheTtlHours?: number;
 }
 
 export interface ProductMatchResponse {

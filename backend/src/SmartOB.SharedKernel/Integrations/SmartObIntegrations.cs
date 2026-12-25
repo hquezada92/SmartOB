@@ -21,7 +21,9 @@ public sealed record ActiveAiProviderSnapshot(
     AiProviderKind ProviderKind,
     string? BaseUrl,
     string ModelName,
-    string ApiKey);
+    string ApiKey,
+    int MaxParallelStores = 2,
+    int CatalogCacheTtlHours = 48);
 
 public sealed record AiProviderHealthResult(
     bool IsHealthy,
@@ -135,6 +137,30 @@ public interface IAiProductLookupClient
 {
     Task<AiProductLookupResult> LookupAsync(
         AiProductLookupRequest request,
+        CancellationToken cancellationToken = default);
+}
+
+public interface ICatalogMatchCache
+{
+    Task<AiProductLookupResult?> TryGetFreshAsync(
+        ActiveAiProviderSnapshot provider,
+        string countryCode,
+        SecondaryMatchStrategy strategy,
+        IReadOnlyList<StoreLookupTarget> orderedStores,
+        string itemName,
+        string? description,
+        string? photoSha256Hash,
+        CancellationToken cancellationToken = default);
+
+    Task StoreAsync(
+        ActiveAiProviderSnapshot provider,
+        string countryCode,
+        SecondaryMatchStrategy strategy,
+        IReadOnlyList<StoreLookupTarget> orderedStores,
+        string itemName,
+        string? description,
+        string? photoSha256Hash,
+        IReadOnlyList<AiProductMatchCandidate> matches,
         CancellationToken cancellationToken = default);
 }
 

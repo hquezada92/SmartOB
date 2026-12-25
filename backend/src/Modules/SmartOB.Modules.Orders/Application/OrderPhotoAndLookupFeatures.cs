@@ -221,6 +221,7 @@ internal sealed class LookupOrderItemHandler : IRequestHandler<LookupOrderItemCo
     private readonly IActiveAiProviderReader _aiProviderReader;
     private readonly IStoreCatalogReader _storeCatalogReader;
     private readonly IAiProductLookupClient _aiLookupClient;
+    private readonly ICatalogMatchCache _catalogCache;
     private readonly IFileStorage _storage;
     private readonly IEncryptionService _encryption;
     private readonly AiIntegrationOptions _aiOptions;
@@ -230,6 +231,7 @@ internal sealed class LookupOrderItemHandler : IRequestHandler<LookupOrderItemCo
         IActiveAiProviderReader aiProviderReader,
         IStoreCatalogReader storeCatalogReader,
         IAiProductLookupClient aiLookupClient,
+        ICatalogMatchCache catalogCache,
         IFileStorage storage,
         IEncryptionService encryption,
         IOptions<AiIntegrationOptions> aiOptions)
@@ -238,6 +240,7 @@ internal sealed class LookupOrderItemHandler : IRequestHandler<LookupOrderItemCo
         _aiProviderReader = aiProviderReader;
         _storeCatalogReader = storeCatalogReader;
         _aiLookupClient = aiLookupClient;
+        _catalogCache = catalogCache;
         _storage = storage;
         _encryption = encryption;
         _aiOptions = aiOptions.Value;
@@ -311,30 +314,59 @@ internal sealed class LookupOrderItemHandler : IRequestHandler<LookupOrderItemCo
                 stores = [selectedStore];
             }
 
-            byte[]? photoBytes = null;
-            if (!string.IsNullOrWhiteSpace(item.PhotoStorageKey))
-            {
-                await using var cipherStream = await _storage.GetAsync(item.PhotoStorageKey, cancellationToken);
-                using var mem = new MemoryStream();
-                await cipherStream.CopyToAsync(mem, cancellationToken);
-                photoBytes = _encryption.DecryptBytes(mem.ToArray());
-            }
-
             var strategy = request.SecondaryStrategyOverride
                            ?? item.SecondaryMatchOverride
                            ?? order.SecondaryMatchPreference;
 
-            var lookupResult = await _aiLookupClient.LookupAsync(
-                new AiProductLookupRequest(
-                    Provider: activeProvider,
-                    ItemName: item.ItemName,
-                    Description: item.Description,
-                    CountryCode: order.CountryCode,
-                    PhotoBytes: photoBytes,
-                    PhotoContentType: item.PhotoContentType,
-                    OrderedStores: stores,
-                    SecondaryStrategy: strategy),
+            // 1. Check tenant-scoped Catalog Match Cache + free live HTML price refresh (<400ms, $0.00 AI cost)
+            var lookupResult = await _catalogCache.TryGetFreshAsync(
+                activeProvider,
+                order.CountryCode,
+                strategy,
+                stores,
+                item.ItemName,
+                item.Description,
+                item.PhotoSha256Hash,
                 cancellationToken);
+
+            // 2. Cache miss (or expired/invalidated): decrypt photo if present and run live AI search
+            if (lookupResult is null)
+            {
+                byte[]? photoBytes = null;
+                if (!string.IsNullOrWhiteSpace(item.PhotoStorageKey))
+                {
+                    await using var cipherStream = await _storage.GetAsync(item.PhotoStorageKey, cancellationToken);
+                    using var mem = new MemoryStream();
+                    await cipherStream.CopyToAsync(mem, cancellationToken);
+                    photoBytes = _encryption.DecryptBytes(mem.ToArray());
+                }
+
+                lookupResult = await _aiLookupClient.LookupAsync(
+                    new AiProductLookupRequest(
+                        Provider: activeProvider,
+                        ItemName: item.ItemName,
+                        Description: item.Description,
+                        CountryCode: order.CountryCode,
+                        PhotoBytes: photoBytes,
+                        PhotoContentType: item.PhotoContentType,
+                        OrderedStores: stores,
+                        SecondaryStrategy: strategy),
+                    cancellationToken);
+
+                if (lookupResult.Success && lookupResult.Matches.Count > 0)
+                {
+                    await _catalogCache.StoreAsync(
+                        activeProvider,
+                        order.CountryCode,
+                        strategy,
+                        stores,
+                        item.ItemName,
+                        item.Description,
+                        item.PhotoSha256Hash,
+                        lookupResult.Matches,
+                        cancellationToken);
+                }
+            }
 
             if (!lookupResult.Success || lookupResult.Matches.Count == 0)
             {

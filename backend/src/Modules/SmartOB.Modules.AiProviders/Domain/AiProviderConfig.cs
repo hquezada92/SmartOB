@@ -14,6 +14,8 @@ public sealed class AiProviderConfig : TenantAggregateRoot
     public string ApiKey { get; set; } = string.Empty;
 
     public string ApiKeyHint { get; set; } = string.Empty;
+    public int MaxParallelStores { get; set; } = 2;
+    public int CatalogCacheTtlHours { get; set; } = 48;
     public bool IsActive { get; set; }
     public string Status { get; set; } = "Unknown";
     public decimal? RemainingCredits { get; set; }

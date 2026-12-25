@@ -27,6 +27,8 @@ public sealed class ActiveAiProviderReader : IActiveAiProviderReader
                 active.ProviderKind,
                 active.BaseUrl,
                 active.ModelName,
-                active.ApiKey);
+                active.ApiKey,
+                active.MaxParallelStores,
+                active.CatalogCacheTtlHours);
     }
 }

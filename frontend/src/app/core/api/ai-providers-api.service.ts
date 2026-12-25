@@ -20,9 +20,20 @@ export class AiProvidersApiService {
 
   update(
     id: string,
-    req: { name: string; providerKind: string; baseUrl?: string | null; modelName: string; apiKey?: string | null },
+    req: { name: string; providerKind: string; baseUrl?: string | null; modelName: string; apiKey?: string | null; maxParallelStores?: number },
   ): Observable<AiProviderResponse> {
     return this.http.put<AiProviderResponse>(`${this.base}/${id}`, req);
+  }
+
+  updateSearchSettings(
+    id: string,
+    maxParallelStores: number,
+    catalogCacheTtlHours: number,
+  ): Observable<AiProviderResponse> {
+    return this.http.patch<AiProviderResponse>(`${this.base}/${id}/search-settings`, {
+      maxParallelStores,
+      catalogCacheTtlHours,
+    });
   }
 
   listModels(id: string): Observable<string[]> {

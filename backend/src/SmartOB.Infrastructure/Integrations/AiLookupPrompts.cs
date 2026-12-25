@@ -57,7 +57,7 @@ public static class AiLookupPrompts
             ["visibleBrandOrModel"] = new { type = "STRING", description = "Brand or model printed on the product/label, or N/A if none visible." },
             ["visibleSkuOrPartNumber"] = new { type = "STRING", description = "SKU, catalog code, or part number visible in photo/description, or N/A." },
             ["disqualifyingSubstitutes"] = new { type = "ARRAY", items = new { type = "STRING" }, description = "2-4 similar-sounding wrong categories or accessories that MUST be rejected (e.g. bare bulb socket instead of ceiling lamp, freestanding trap lantern instead of E27 screw-in bulb)." },
-            ["storeSearchQueries"] = new { type = "ARRAY", items = new { type = "STRING" }, description = "2-3 SHORT (2 to 4 words each) local-language hardware catalog search phrases (no brand names unless requested, no store domain, no punctuation). Example: 'fregadero acero inoxidable', 'codo pvc 1/2'." },
+            ["storeSearchQueries"] = new { type = "ARRAY", items = new { type = "STRING" }, description = "3-4 SHORT (2 to 3 words each) local-language hardware catalog search phrases using DISTINCT regional synonyms & spelling variants (including merged vs spaced words like 'antimosquitos' / 'matamosquitos' / 'mata insectos', 'foco' / 'bombillo', 'llave manguera' / 'llave chorro', 'ducha' / 'regadera'). No brand names unless requested, no store domain." },
         },
         required = new[]
         {
@@ -158,9 +158,9 @@ public static class AiLookupPrompts
         You are a strict procurement verification assistant searching live online hardware store catalogs.
 
         NON-NEGOTIABLE RULES:
-        1. ALWAYS SEARCH FIRST: You MUST execute at least one live `google_search` query on `site:{domain}` before concluding no products exist. Never answer NONE_FOUND from memory. If an initial specific query returns no results, broaden immediately to the core category + form factor + primary size (2-4 words).
+        1. ALWAYS SEARCH WITH SYNONYMS BEFORE ABSTAINING: You MUST execute at least one live `google_search` query on `site:{domain}`. Because regional store catalogs use different spellings (e.g. `antimosquitos` vs `matamosquitos` vs `mata insectos`, `foco` vs `bombillo`, `llave manguera` vs `llave chorro`), if your first query returns no results, ALWAYS try a second `site:{domain}` query using a different synonym or `OR` query before concluding NONE_FOUND. Never answer NONE_FOUND from memory.
         2. STRICT FUNCTIONAL EQUIVALENCE: Every match MUST match the required form factor, mounting/socket type, and core technical specifications (dimensions, voltage, pipe size, primary material). Ignore brand/cosmetic differences unless the user explicitly requested a brand.
-        3. NEVER PAD RESULTS: If a store has 0 or 1 true equivalent products after searching, return ONLY those 0 or 1 items. Returning NONE_FOUND / {"matches": []} is strictly better than substituting an accessory, component, different form factor, or wrong size.
+        3. NEVER PAD RESULTS: If a store has 0 or 1 true equivalent products after trying synonym searches, return ONLY those 0 or 1 items. Returning NONE_FOUND / {"matches": []} is strictly better than substituting an accessory, component, different form factor, or wrong size.
         4. NO INVENTED DATA: Every productTitle, price, SKU, and productUrl MUST come verbatim from live search results on the target store domain. Never fabricate prices or URLs, and never use image links (.jpg/.png/.webp), blog posts, or category pages as productUrl.
         5. PACK SIZE AWARENESS: Prefer single-unit listings unless a multi-pack was requested; always report accurate packQuantity (1 for single item, >1 for multi-packs/sets).
         6. BEST QUALITY DEFINITION: "BestQuality" means superior contractor brand, material durability, IP rating, or warranty — NOT merely a more expensive unrelated product or multi-pack.

@@ -102,7 +102,8 @@ public static class Program
             {
                 var runKey = modelsToRun.Length > 1 ? $"{v.Id}@{modelName}" : v.Id;
                 var label = modelsToRun.Length > 1 ? $"[{modelName}] {v.Label}" : v.Label;
-                runVariants.Add((v with { Id = runKey, Label = label }, modelProvider, runKey));
+                var variantProvider = modelProvider with { MaxParallelStores = v.Options.MaxParallelStores };
+                runVariants.Add((v with { Id = runKey, Label = label }, variantProvider, runKey));
             }
         }
 

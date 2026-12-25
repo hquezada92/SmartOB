@@ -25,7 +25,7 @@ import { ToastService } from '../../shared/ui/toast.service';
 
     @if (isPlatformAdminWithoutTenant()) {
       <div class="card" style="margin-bottom: 1rem; border-left: 4px solid var(--warning);">
-        <strong>Platform Admin view:</strong> Sign in as a <code>TenantAdmin</code> (for example, <code translate="no">admin&#64;demo.smartob.local</code>) to add or edit organization AI providers.
+        <strong>Platform Admin view:</strong> You can tune <code>Max Parallel Stores</code> (1–5) and <code>Catalog Cache TTL</code> (0–168h, with free live HTML price refresh) per tenant AI provider below to balance lookup recall vs. API cost. To add or edit organization API keys, sign in as a <code>TenantAdmin</code> (for example, <code translate="no">admin&#64;demo.smartob.local</code>).
       </div>
     }
 
@@ -145,10 +145,66 @@ import { ToastService } from '../../shared/ui/toast.service';
             }
           </div>
 
-          <div class="row muted" style="margin: 0.45rem 0;">
+          <div class="row muted" style="margin: 0.45rem 0; flex-wrap: wrap;">
             <span>Model: <code translate="no">{{ p.modelName }}</code></span>
             <span>Key: <code translate="no">{{ p.apiKeyHint }}</code></span>
+            <span class="badge badge-neutral num">Parallel Stores: {{ p.maxParallelStores }}</span>
+            <span class="badge badge-neutral num">
+              Cache: {{ p.catalogCacheTtlHours > 0 ? p.catalogCacheTtlHours + 'h' : 'Off' }}
+            </span>
+            @if (isAppAdmin()) {
+              <span class="muted" style="font-size: 0.78rem;">Tenant: <code translate="no">{{ p.tenantId.slice(0, 8) }}</code></span>
+            }
           </div>
+
+          @if (isAppAdmin()) {
+            <div class="row" style="margin: 0.55rem 0 0.75rem; align-items: center; flex-wrap: wrap; gap: 0.5rem;">
+              <label [attr.for]="'mps-' + p.id" class="muted" style="font-size: 0.82rem; font-weight: 600;">
+                Parallel Stores:
+              </label>
+              <select
+                [id]="'mps-' + p.id"
+                class="select"
+                style="max-width: 220px;"
+                [ngModel]="getDraftParallelStores(p)"
+                [ngModelOptions]="{ standalone: true }"
+                (ngModelChange)="setDraftParallelStores(p.id, +$event)"
+              >
+                <option [ngValue]="1">1 — Strict priority (lowest cost)</option>
+                <option [ngValue]="2">2 — Top 2 parallel (recommended)</option>
+                <option [ngValue]="3">3 — Top 3 parallel</option>
+                <option [ngValue]="4">4 — Top 4 parallel</option>
+                <option [ngValue]="5">5 — Top 5 parallel</option>
+              </select>
+
+              <label [attr.for]="'ttl-' + p.id" class="muted" style="font-size: 0.82rem; font-weight: 600;">
+                Cache TTL:
+              </label>
+              <select
+                [id]="'ttl-' + p.id"
+                class="select"
+                style="max-width: 210px;"
+                [ngModel]="getDraftCacheTtl(p)"
+                [ngModelOptions]="{ standalone: true }"
+                (ngModelChange)="setDraftCacheTtl(p.id, +$event)"
+              >
+                <option [ngValue]="0">Off (always run live AI)</option>
+                <option [ngValue]="24">24h + live price refresh</option>
+                <option [ngValue]="48">48h + live price (recommended)</option>
+                <option [ngValue]="72">72h + live price refresh</option>
+                <option [ngValue]="168">7 days + live price refresh</option>
+              </select>
+
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                [disabled]="savingParallelId() === p.id || !hasSearchSettingsChanged(p)"
+                (click)="saveSearchSettings(p)"
+              >
+                {{ savingParallelId() === p.id ? 'Saving…' : 'Apply' }}
+              </button>
+            </div>
+          }
 
           <div class="row" style="margin-bottom: 0.7rem;">
             <span class="badge" [class]="p.status === 'Healthy' ? 'badge-success' : p.status === 'Error' ? 'badge-danger' : 'badge-neutral'">
@@ -198,9 +254,13 @@ export class AiProvidersComponent implements OnInit {
   readonly showForm = signal(false);
   readonly editingId = signal<string | null>(null);
   readonly saving = signal(false);
+  readonly savingParallelId = signal<string | null>(null);
   readonly loadingModels = signal(false);
   readonly availableModels = signal<string[]>([]);
+  private readonly draftParallelStores = signal<Record<string, number>>({});
+  private readonly draftCacheTtl = signal<Record<string, number>>({});
 
+  readonly isAppAdmin = computed(() => this.auth.hasRole('AppAdmin'));
   readonly canManage = computed(
     () => this.auth.hasRole('TenantAdmin') || (this.auth.hasRole('AppAdmin') && !!this.auth.user()?.tenantId),
   );
@@ -340,6 +400,50 @@ export class AiProvidersComponent implements OnInit {
         this.load();
       },
       error: () => this.toast.show('Status check failed.', 'error'),
+    });
+  }
+
+  getDraftParallelStores(p: AiProviderResponse): number {
+    return this.draftParallelStores()[p.id] ?? p.maxParallelStores;
+  }
+
+  setDraftParallelStores(id: string, value: number): void {
+    this.draftParallelStores.update((cur) => ({ ...cur, [id]: value }));
+  }
+
+  getDraftCacheTtl(p: AiProviderResponse): number {
+    return this.draftCacheTtl()[p.id] ?? p.catalogCacheTtlHours;
+  }
+
+  setDraftCacheTtl(id: string, value: number): void {
+    this.draftCacheTtl.update((cur) => ({ ...cur, [id]: value }));
+  }
+
+  hasSearchSettingsChanged(p: AiProviderResponse): boolean {
+    return (
+      this.getDraftParallelStores(p) !== p.maxParallelStores ||
+      this.getDraftCacheTtl(p) !== p.catalogCacheTtlHours
+    );
+  }
+
+  saveSearchSettings(p: AiProviderResponse): void {
+    const nextParallel = this.getDraftParallelStores(p);
+    const nextTtl = this.getDraftCacheTtl(p);
+    this.savingParallelId.set(p.id);
+    this.aiApi.updateSearchSettings(p.id, nextParallel, nextTtl).subscribe({
+      next: (updated) => {
+        this.savingParallelId.set(null);
+        this.providers.update((list) => list.map((item) => (item.id === updated.id ? updated : item)));
+        const cacheLabel = updated.catalogCacheTtlHours > 0 ? `${updated.catalogCacheTtlHours}h` : 'Off';
+        this.toast.show(
+          `${updated.name}: Parallel Stores=${updated.maxParallelStores}, Cache TTL=${cacheLabel}.`,
+          'success',
+        );
+      },
+      error: (err: { error?: { detail?: string } }) => {
+        this.savingParallelId.set(null);
+        this.toast.show(err?.error?.detail || 'Could not update search settings.', 'error');
+      },
     });
   }
 

@@ -31,7 +31,7 @@ public sealed class AiIntegrationOptions
     public int MaxOutputTokens { get; set; } = 1536;
     public int MaxImageDimensionPx { get; set; } = 1024;
     public int ImageJpegQuality { get; set; } = 80;
-    public int MaxParallelStores { get; set; } = 3;
+    public int MaxParallelStores { get; set; } = 2;
     public bool EnableLivePriceVerification { get; set; } = true;
     public bool EnableGeminiUrlContext { get; set; }
 }
@@ -637,8 +637,12 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
             _logger.LogWarning(ex, "Stage0 ItemSpecification extraction failed; falling back to direct store prompts");
         }
 
-        // Stage 1: Parallel text-only grounded searches across top-N priority stores (bounded concurrency)
-        var batchSize = Math.Clamp(_options.MaxParallelStores, 1, 5);
+        // Stage 1: Parallel text-only grounded searches across top-N priority stores (bounded concurrency).
+        // Per-provider MaxParallelStores (configured by AppAdmin) takes precedence over the global default.
+        var configuredBatch = request.Provider.MaxParallelStores > 0
+            ? request.Provider.MaxParallelStores
+            : _options.MaxParallelStores;
+        var batchSize = Math.Clamp(configuredBatch, 1, 5);
         var verifiedPool = new List<AiProductMatchCandidate>();
         var textOnlyRequest = request with { PhotoBytes = null, PhotoContentType = null };
 
@@ -682,10 +686,13 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
         LookupMetricsCollector metrics,
         CancellationToken cancellationToken)
     {
+        var configuredBatch = request.Provider.MaxParallelStores > 0
+            ? request.Provider.MaxParallelStores
+            : _options.MaxParallelStores;
         var orderedStores = request.OrderedStores
             .OrderBy(s => s.LookupPriority)
             .ThenBy(s => s.Name)
-            .Take(Math.Clamp(_options.MaxParallelStores, 1, 5))
+            .Take(Math.Clamp(configuredBatch, 1, 5))
             .ToList();
 
         foreach (var _ in orderedStores)
@@ -805,41 +812,7 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
                 metrics.AddQueries(searchRes.SearchQueries);
                 metrics.AddGroundedChunks(searchRes.GroundedSources.Count);
 
-                // Zero-query safety retry: if the model skipped google_search completely (0 queries & 0 grounded chunks),
-            // retry once with a short broadened site:{domain} query so transient non-search abstentions don't drop recall.
-            if (searchRes.SearchQueries.Count == 0 && searchRes.GroundedSources.Count == 0)
-            {
-                var shortQuery = spec?.StoreSearchQueries.FirstOrDefault()
-                                 ?? spec?.CanonicalNameLocal
-                                 ?? request.ItemName;
-                var retryPrompt = $"""
-                    Use Google Search right now with query: site:{storeDomain} {shortQuery}
-                    Find 0 to 3 functionally equivalent products on {storeDomain} ({store.Name}, {countryName}) for "{spec?.CanonicalNameLocal ?? request.ItemName}" (form factor: {spec?.RequiredFormFactor ?? request.ItemName}).
-                    Do NOT return wrong categories ({(spec is not null ? string.Join("; ", spec.DisqualifyingSubstitutes) : "accessories")}).
-                    If truly none exist on {storeDomain} after searching, reply: NONE_FOUND.
-                    Otherwise output one line per product:
-                    MATCH: <exact product title> || SKU: <code or N/A> || PRICE: <number> || CURRENCY: USD || PACK: 1 || CATEGORY: <PrimaryPriority|Cheapest|BestQuality> || CONF: <0.50-0.99> || URL: <exact product page url on {storeDomain} or NONE> || REASON: <brief match>
-                    """;
-
-                var retrySw = Stopwatch.StartNew();
-                searchRes = await CallGeminiGroundedSearchAsync(
-                    request,
-                    retryPrompt,
-                    systemInstruction,
-                    includePhoto: false,
-                    responseSchema: null,
-                    temperature: 0.1,
-                    legacyThinkingMatch: false,
-                    useUrlContext: _options.EnableGeminiUrlContext,
-                    cancellationToken);
-                retrySw.Stop();
-                metrics.AddSearchMs(retrySw.ElapsedMilliseconds);
-                metrics.AddTokens(searchRes.Usage);
-                metrics.AddQueries(searchRes.SearchQueries);
-                metrics.AddGroundedChunks(searchRes.GroundedSources.Count);
-            }
-
-            storeGrounded = FilterStoreGroundedSources(searchRes.GroundedSources, storeDomain, store.Name);
+                storeGrounded = FilterStoreGroundedSources(searchRes.GroundedSources, storeDomain, store.Name);
                 var inlineUrls = ExtractUrlsFromText(searchRes.Text)
                     .Where(u => IsValidProductPageUrl(u) && IsSameStoreBrand(u, storeDomain, store.Name))
                     .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -916,38 +889,61 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
             metrics.AddQueries(searchRes.SearchQueries);
             metrics.AddGroundedChunks(searchRes.GroundedSources.Count);
 
-            // Zero-query safety retry: if the model skipped google_search completely (0 queries & 0 grounded chunks),
-            // retry once with a short broadened site:{domain} query so transient non-search abstentions don't drop recall.
+            // Zero-query safety retry: if the model returned 0 queries & 0 grounded chunks (e.g. first
+            // spelling didn't match this store's catalog wording), retry once using alternate synonyms
+            // combined with OR and a bounded 18s timeout so we recover recall without long tail spikes.
             if (searchRes.SearchQueries.Count == 0 && searchRes.GroundedSources.Count == 0)
             {
-                var shortQuery = spec?.StoreSearchQueries.FirstOrDefault()
-                                 ?? spec?.CanonicalNameLocal
-                                 ?? request.ItemName;
+                var synonymQueries = (spec?.StoreSearchQueries ?? Array.Empty<string>())
+                    .Skip(1)
+                    .Concat(spec?.StoreSearchQueries.Take(1) ?? Array.Empty<string>())
+                    .Append(request.ItemName)
+                    .Where(q => !string.IsNullOrWhiteSpace(q))
+                    .Select(q => q.Trim())
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Take(3)
+                    .ToList();
+
+                var orClause = synonymQueries.Count > 1
+                    ? string.Join(" OR ", synonymQueries.Select(q => $"({q})"))
+                    : (synonymQueries.FirstOrDefault() ?? request.ItemName);
+
                 var retryPrompt = $"""
-                    Use Google Search right now with query: site:{storeDomain} {shortQuery}
+                    Use Google Search right now on {storeDomain} trying broader regional synonym terms:
+                    Query 1: site:{storeDomain} {orClause}
+                    Query 2 (if needed): broaden to just the 2 core keywords in Spanish/local spelling (for example merged vs spaced compound words).
                     Find 0 to 3 functionally equivalent products on {storeDomain} ({store.Name}, {countryName}) for "{spec?.CanonicalNameLocal ?? request.ItemName}" (form factor: {spec?.RequiredFormFactor ?? request.ItemName}).
                     Do NOT return wrong categories ({(spec is not null ? string.Join("; ", spec.DisqualifyingSubstitutes) : "accessories")}).
-                    If truly none exist on {storeDomain} after searching, reply: NONE_FOUND.
+                    If truly none exist on {storeDomain} after searching synonyms, reply: NONE_FOUND.
                     Otherwise output one line per product:
                     MATCH: <exact product title> || SKU: <code or N/A> || PRICE: <number> || CURRENCY: USD || PACK: 1 || CATEGORY: <PrimaryPriority|Cheapest|BestQuality> || CONF: <0.50-0.99> || URL: <exact product page url on {storeDomain} or NONE> || REASON: <brief match>
                     """;
 
-                var retrySw = Stopwatch.StartNew();
-                searchRes = await CallGeminiGroundedSearchAsync(
-                    request,
-                    retryPrompt,
-                    systemInstruction,
-                    includePhoto: false,
-                    responseSchema: null,
-                    temperature: 0.1,
-                    legacyThinkingMatch: false,
-                    useUrlContext: _options.EnableGeminiUrlContext,
-                    cancellationToken);
-                retrySw.Stop();
-                metrics.AddSearchMs(retrySw.ElapsedMilliseconds);
-                metrics.AddTokens(searchRes.Usage);
-                metrics.AddQueries(searchRes.SearchQueries);
-                metrics.AddGroundedChunks(searchRes.GroundedSources.Count);
+                using var retryCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                retryCts.CancelAfter(TimeSpan.FromSeconds(18));
+                try
+                {
+                    var retrySw = Stopwatch.StartNew();
+                    searchRes = await CallGeminiGroundedSearchAsync(
+                        request,
+                        retryPrompt,
+                        systemInstruction,
+                        includePhoto: false,
+                        responseSchema: null,
+                        temperature: 0.1,
+                        legacyThinkingMatch: false,
+                        useUrlContext: _options.EnableGeminiUrlContext,
+                        retryCts.Token);
+                    retrySw.Stop();
+                    metrics.AddSearchMs(retrySw.ElapsedMilliseconds);
+                    metrics.AddTokens(searchRes.Usage);
+                    metrics.AddQueries(searchRes.SearchQueries);
+                    metrics.AddGroundedChunks(searchRes.GroundedSources.Count);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    _logger.LogWarning("Zero-query synonym retry timed out after 18s for {StoreName}", store.Name);
+                }
             }
 
             storeGrounded = FilterStoreGroundedSources(searchRes.GroundedSources, storeDomain, store.Name);

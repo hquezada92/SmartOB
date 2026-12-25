@@ -17,6 +17,8 @@ internal sealed class AiProviderConfigConfiguration : IEntityTypeConfiguration<A
         builder.Property(x => x.ModelName).HasMaxLength(150).IsRequired();
         builder.Property(x => x.ApiKey).HasMaxLength(2048).IsRequired();
         builder.Property(x => x.ApiKeyHint).HasMaxLength(32).IsRequired();
+        builder.Property(x => x.MaxParallelStores).HasDefaultValue(2).IsRequired();
+        builder.Property(x => x.CatalogCacheTtlHours).HasDefaultValue(48).IsRequired();
         builder.Property(x => x.Status).HasMaxLength(32).IsRequired();
         builder.Property(x => x.RemainingCredits).HasPrecision(18, 4);
         builder.Property(x => x.CreditsCurrency).HasMaxLength(12);

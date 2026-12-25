@@ -20,14 +20,22 @@ public static class AiProviderEndpoints
         string? BaseUrl,
         string ModelName,
         string ApiKey,
-        bool SetActive = false);
+        bool SetActive = false,
+        int? MaxParallelStores = null,
+        int? CatalogCacheTtlHours = null);
 
     public sealed record UpdateAiProviderRequest(
         string Name,
         AiProviderKind ProviderKind,
         string? BaseUrl,
         string ModelName,
-        string? ApiKey = null);
+        string? ApiKey = null,
+        int? MaxParallelStores = null,
+        int? CatalogCacheTtlHours = null);
+
+    public sealed record UpdateAiProviderSearchSettingsRequest(
+        int MaxParallelStores,
+        int? CatalogCacheTtlHours = null);
 
     public static IEndpointRouteBuilder MapAiProviderEndpoints(this IEndpointRouteBuilder app)
     {
@@ -47,7 +55,7 @@ public static class AiProviderEndpoints
 
         group.MapPost("/", async (CreateAiProviderRequest req, ISender sender, CancellationToken ct) =>
             (await sender.SendAsync(
-                new CreateAiProviderCommand(req.Name, req.ProviderKind, req.BaseUrl, req.ModelName, req.ApiKey, req.SetActive), ct))
+                new CreateAiProviderCommand(req.Name, req.ProviderKind, req.BaseUrl, req.ModelName, req.ApiKey, req.SetActive, req.MaxParallelStores, req.CatalogCacheTtlHours), ct))
                 .ToHttp(StatusCodes.Status201Created, p => $"/api/v1/ai-providers/{p.Id}"))
             .RequireAuthorization(SmartObPolicies.TenantAdminOrAbove)
             .WithSummary("Register a new AI API configuration (Gemini, OpenAI, OpenCode, or Simulated)")
@@ -55,9 +63,16 @@ public static class AiProviderEndpoints
 
         group.MapPut("/{id:guid}", async (Guid id, UpdateAiProviderRequest req, ISender sender, CancellationToken ct) =>
             (await sender.SendAsync(
-                new UpdateAiProviderCommand(id, req.Name, req.ProviderKind, req.BaseUrl, req.ModelName, req.ApiKey), ct)).ToHttp())
+                new UpdateAiProviderCommand(id, req.Name, req.ProviderKind, req.BaseUrl, req.ModelName, req.ApiKey, req.MaxParallelStores, req.CatalogCacheTtlHours), ct)).ToHttp())
             .RequireAuthorization(SmartObPolicies.TenantAdminOrAbove)
             .WithSummary("Update an AI API configuration")
+            .Produces<AiProviderResponse>(StatusCodes.Status200OK);
+
+        group.MapPatch("/{id:guid}/search-settings", async (Guid id, UpdateAiProviderSearchSettingsRequest req, ISender sender, CancellationToken ct) =>
+            (await sender.SendAsync(
+                new UpdateAiProviderSearchSettingsCommand(id, req.MaxParallelStores, req.CatalogCacheTtlHours), ct)).ToHttp())
+            .RequireAuthorization(SmartObPolicies.AppAdminOnly)
+            .WithSummary("Configure per-provider parallel store concurrency and catalog cache TTL (AppAdmin only)")
             .Produces<AiProviderResponse>(StatusCodes.Status200OK);
 
         group.MapPost("/{id:guid}/activate", async (Guid id, ISender sender, CancellationToken ct) =>
