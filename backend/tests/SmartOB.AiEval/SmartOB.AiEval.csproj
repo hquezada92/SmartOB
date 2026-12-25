@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\SmartOB.SharedKernel\SmartOB.SharedKernel.csproj" />
+    <ProjectReference Include="..\..\src\SmartOB.Infrastructure\SmartOB.Infrastructure.csproj" />
+  </ItemGroup>
+</Project>

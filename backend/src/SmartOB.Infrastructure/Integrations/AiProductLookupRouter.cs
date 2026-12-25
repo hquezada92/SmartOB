@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -18,6 +20,20 @@ public sealed class AiIntegrationOptions
     public bool EnableGeminiGoogleSearch { get; set; } = true;
     public int HttpTimeoutSeconds { get; set; } = 60;
     public int ItemLookupCooldownSeconds { get; set; } = 60;
+
+    // Winning V7 defaults (Phase 1 benchmark: 96.3 composite score, 100% precision/URL/price, 4x faster than baseline)
+    public AiLookupPipelineMode PipelineMode { get; set; } = AiLookupPipelineMode.VisionSpecParallelStores;
+    public string GeminiThinkingLevel { get; set; } = "LOW";
+    public string GeminiExtractThinkingLevel { get; set; } = "MINIMAL";
+    public string? ExtractionModelOverride { get; set; }
+    public bool ForceTwoStepExtraction { get; set; } = true;
+    public bool EnableCompactLineParser { get; set; } = true;
+    public int MaxOutputTokens { get; set; } = 1536;
+    public int MaxImageDimensionPx { get; set; } = 1024;
+    public int ImageJpegQuality { get; set; } = 80;
+    public int MaxParallelStores { get; set; } = 3;
+    public bool EnableLivePriceVerification { get; set; } = true;
+    public bool EnableGeminiUrlContext { get; set; }
 }
 
 public sealed record GroundedWebSource(string Url, string Title);
@@ -232,7 +248,7 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
         {
             if (request.Provider.ProviderKind == AiProviderKind.Gemini && _options.EnableGeminiGoogleSearch)
             {
-                return await LookupGeminiInPriorityOrderAsync(request, cancellationToken);
+                return await LookupGeminiOrchestratedAsync(request, cancellationToken);
             }
 
             var prompt = BuildMultiStorePrompt(request);
@@ -276,8 +292,142 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
         }
     }
 
-    private async Task<AiProductLookupResult> LookupGeminiInPriorityOrderAsync(
+    private sealed class LookupMetricsCollector
+    {
+        private long _visionMs;
+        private long _searchMs;
+        private long _extractMs;
+        private long _verifyMs;
+        private int _promptTokens;
+        private int _thoughtTokens;
+        private int _outputTokens;
+        private int _groundedChunks;
+        private int _storesSearched;
+        private int _livePriceVerified;
+        private readonly ConcurrentQueue<string> _queries = new();
+
+        public int ImageBytesSent { get; set; }
+
+        public void AddVisionMs(long ms) => Interlocked.Add(ref _visionMs, ms);
+        public void AddSearchMs(long ms) => Interlocked.Add(ref _searchMs, ms);
+        public void AddExtractMs(long ms) => Interlocked.Add(ref _extractMs, ms);
+        public void AddVerifyMs(long ms) => Interlocked.Add(ref _verifyMs, ms);
+        public void AddTokens(GeminiTokenUsage usage)
+        {
+            Interlocked.Add(ref _promptTokens, usage.PromptTokens);
+            Interlocked.Add(ref _thoughtTokens, usage.ThoughtTokens);
+            Interlocked.Add(ref _outputTokens, usage.OutputTokens);
+        }
+
+        public void AddGroundedChunks(int count) => Interlocked.Add(ref _groundedChunks, count);
+        public void IncrementStoresSearched() => Interlocked.Increment(ref _storesSearched);
+        public void IncrementLivePriceVerified() => Interlocked.Increment(ref _livePriceVerified);
+        public void AddQueries(IEnumerable<string> queries)
+        {
+            foreach (var q in queries)
+            {
+                _queries.Enqueue(q);
+            }
+        }
+
+        public AiLookupDiagnostics Build(string mode, string model, long totalMs)
+        {
+            var queryList = _queries.ToArray();
+            return new AiLookupDiagnostics(
+                PipelineMode: mode,
+                ModelName: model,
+                VisionMs: Interlocked.Read(ref _visionMs),
+                SearchMs: Interlocked.Read(ref _searchMs),
+                ExtractMs: Interlocked.Read(ref _extractMs),
+                VerifyMs: Interlocked.Read(ref _verifyMs),
+                TotalMs: totalMs,
+                PromptTokens: Volatile.Read(ref _promptTokens),
+                ThoughtTokens: Volatile.Read(ref _thoughtTokens),
+                OutputTokens: Volatile.Read(ref _outputTokens),
+                SearchQueriesCount: queryList.Length,
+                GroundedChunksCount: Volatile.Read(ref _groundedChunks),
+                StoresSearchedCount: Volatile.Read(ref _storesSearched),
+                LivePriceVerifiedCount: Volatile.Read(ref _livePriceVerified),
+                ImageBytesSent: ImageBytesSent,
+                SearchQueries: queryList);
+        }
+    }
+
+    private sealed record GeminiTokenUsage(int PromptTokens, int ThoughtTokens, int OutputTokens);
+
+    private sealed record LiveVerificationResult(bool IsValid, LiveProductPageMetadata? Metadata);
+
+    private async Task<AiProductLookupResult> LookupGeminiOrchestratedAsync(
         AiProductLookupRequest request,
+        CancellationToken cancellationToken)
+    {
+        var totalSw = Stopwatch.StartNew();
+        var metrics = new LookupMetricsCollector();
+        var mode = _options.PipelineMode;
+
+        // Preprocess image once for modern pipelines (V2-V8); keep raw bytes for V0/V1 baseline parity
+        var effectiveRequest = request;
+        if (mode is not (AiLookupPipelineMode.LegacyTwoStepSequential or AiLookupPipelineMode.TwoStepTunedThinking)
+            && request.PhotoBytes is { Length: > 0 }
+            && _options.MaxImageDimensionPx > 0)
+        {
+            var (preparedBytes, preparedType) = AiImagePreprocessor.PrepareForAi(
+                request.PhotoBytes,
+                request.PhotoContentType,
+                _options.MaxImageDimensionPx,
+                _options.ImageJpegQuality);
+            effectiveRequest = request with
+            {
+                PhotoBytes = preparedBytes,
+                PhotoContentType = preparedType,
+            };
+        }
+
+        metrics.ImageBytesSent = effectiveRequest.PhotoBytes?.Length ?? 0;
+
+        AiProductLookupResult result = mode switch
+        {
+            AiLookupPipelineMode.LegacyTwoStepSequential =>
+                await LookupGeminiLegacyOrTunedTwoStepAsync(effectiveRequest, legacyThinkingMatch: true, metrics, cancellationToken),
+            AiLookupPipelineMode.TwoStepTunedThinking =>
+                await LookupGeminiLegacyOrTunedTwoStepAsync(effectiveRequest, legacyThinkingMatch: false, metrics, cancellationToken),
+            AiLookupPipelineMode.SingleCallStructured =>
+                await LookupGeminiSingleCallPerStoreAsync(effectiveRequest, metrics, cancellationToken),
+            AiLookupPipelineMode.VisionSpecParallelStores =>
+                await LookupGeminiVisionSpecParallelAsync(effectiveRequest, metrics, cancellationToken),
+            AiLookupPipelineMode.SingleMultiStoreCall =>
+                await LookupGeminiSingleMultiStoreAsync(effectiveRequest, metrics, cancellationToken),
+            _ => await LookupGeminiVisionSpecParallelAsync(effectiveRequest, metrics, cancellationToken),
+        };
+
+        totalSw.Stop();
+        var diag = metrics.Build(mode.ToString(), request.Provider.ModelName, totalSw.ElapsedMilliseconds);
+        _logger.LogInformation(
+            "AI lookup [{Mode}] model={Model} success={Success} matches={Matches} totalMs={TotalMs} (vision={VisionMs} search={SearchMs} extract={ExtractMs} verify={VerifyMs}) tokens=(in={In},thought={Thought},out={Out}) queries={Queries} chunks={Chunks} livePriceVerified={LivePrice} imgBytes={ImgBytes}",
+            diag.PipelineMode,
+            diag.ModelName,
+            result.Success,
+            result.Matches.Count,
+            diag.TotalMs,
+            diag.VisionMs,
+            diag.SearchMs,
+            diag.ExtractMs,
+            diag.VerifyMs,
+            diag.PromptTokens,
+            diag.ThoughtTokens,
+            diag.OutputTokens,
+            diag.SearchQueriesCount,
+            diag.GroundedChunksCount,
+            diag.LivePriceVerifiedCount,
+            diag.ImageBytesSent);
+
+        return result with { Diagnostics = diag };
+    }
+
+    private async Task<AiProductLookupResult> LookupGeminiLegacyOrTunedTwoStepAsync(
+        AiProductLookupRequest request,
+        bool legacyThinkingMatch,
+        LookupMetricsCollector metrics,
         CancellationToken cancellationToken)
     {
         var orderedStores = request.OrderedStores
@@ -290,18 +440,31 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
 
         foreach (var store in orderedStores)
         {
-            // Step 1: Plain-text grounded search (avoids the Gemini API JSON+grounding conflict where
-            // forcing raw JSON drops groundingMetadata.groundingChunks).
+            metrics.IncrementStoresSearched();
             string researchText;
             IReadOnlyList<GroundedWebSource> groundedSources;
             IReadOnlyList<string> searchQueries;
             try
             {
+                var sw = Stopwatch.StartNew();
                 var researchPrompt = BuildSingleStoreResearchPrompt(request, store);
-                (researchText, groundedSources, searchQueries) = await CallGeminiGroundedSearchAsync(
+                var searchRes = await CallGeminiGroundedSearchAsync(
                     request,
                     researchPrompt,
+                    systemInstruction: null,
+                    includePhoto: true,
+                    responseSchema: null,
+                    temperature: 0.2,
+                    legacyThinkingMatch: legacyThinkingMatch,
+                    useUrlContext: false,
                     cancellationToken);
+                sw.Stop();
+                metrics.AddSearchMs(sw.ElapsedMilliseconds);
+                metrics.AddTokens(searchRes.Usage);
+                metrics.AddQueries(searchRes.SearchQueries);
+                metrics.AddGroundedChunks(searchRes.GroundedSources.Count);
+
+                (researchText, groundedSources, searchQueries) = (searchRes.Text, searchRes.GroundedSources, searchRes.SearchQueries);
             }
             catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
@@ -313,47 +476,19 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
             }
 
             var storeDomain = GetRegistrableDomain(store.BaseUrl);
-            var storeGrounded = groundedSources
-                .Where(g => IsSameStoreBrand(g.Url, storeDomain, store.Name)
-                            || IsSameStoreBrand($"https://{g.Title.Trim()}", storeDomain, store.Name)
-                            || g.Title.Contains(storeDomain, StringComparison.OrdinalIgnoreCase)
-                            || (store.Name.Length >= 4 && g.Title.Contains(store.Name, StringComparison.OrdinalIgnoreCase)))
-                .ToList();
-
+            var storeGrounded = FilterStoreGroundedSources(groundedSources, storeDomain, store.Name);
             var inlineStoreUrls = ExtractUrlsFromText(researchText)
                 .Where(u => IsValidProductPageUrl(u) && IsSameStoreBrand(u, storeDomain, store.Name))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            var preview = string.IsNullOrWhiteSpace(researchText)
-                ? "(empty)"
-                : researchText.ReplaceLineEndings(" ").Trim();
-            if (preview.Length > 280)
-            {
-                preview = preview[..280] + "...";
-            }
-
-            _logger.LogInformation(
-                "Priority #{Priority} store {StoreName}: Step1 queries=[{Queries}], totalGrounded={TotalGrounded}, storeGrounded={GroundedCount}, inlineUrls={InlineCount} [{Urls}] | text=\"{Preview}\"",
-                store.LookupPriority,
-                store.Name,
-                string.Join(" | ", searchQueries.Take(4)),
-                groundedSources.Count,
-                storeGrounded.Count,
-                inlineStoreUrls.Count,
-                string.Join(" | ", storeGrounded.Take(5).Select(g => $"{g.Title}=>{g.Url}")),
-                preview);
+            LogStep1Summary(store, searchQueries, groundedSources.Count, storeGrounded, inlineStoreUrls, researchText);
 
             if (string.IsNullOrWhiteSpace(researchText) || (storeGrounded.Count == 0 && inlineStoreUrls.Count == 0))
             {
-                _logger.LogInformation(
-                    "Priority #{Priority} store {StoreName} had no grounded or direct store links; moving to next priority store",
-                    store.LookupPriority,
-                    store.Name);
                 continue;
             }
 
-            // Step 2: Fast structured JSON extraction (no search tool) binding products to the real URLs from Step 1.
             var allowedUrlPool = storeGrounded
                 .Select(g => g.Url)
                 .Concat(inlineStoreUrls)
@@ -361,47 +496,43 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
                 .Take(12)
                 .ToList();
 
+            var extractSw = Stopwatch.StartNew();
             var extractionPrompt = BuildStructuredExtractionPrompt(request, store, researchText, allowedUrlPool);
-            var structuredJson = await CallGeminiStructuredJsonAsync(request, extractionPrompt, cancellationToken);
+            var (structuredJson, extractUsage) = await CallGeminiStructuredJsonAsync(
+                request,
+                extractionPrompt,
+                systemInstruction: null,
+                responseSchema: null,
+                legacyThinkingMatch: legacyThinkingMatch,
+                cancellationToken);
+            extractSw.Stop();
+            metrics.AddExtractMs(extractSw.ElapsedMilliseconds);
+            metrics.AddTokens(extractUsage);
+
             var extractedJson = ExtractJsonObject(structuredJson);
             var rawItems = DeserializeMatchItems(extractedJson);
 
-            _logger.LogInformation(
-                "Priority #{Priority} store {StoreName}: Step2 extracted {RawCount} structured candidate(s)",
-                store.LookupPriority,
-                store.Name,
-                rawItems.Count);
-
+            var verifySw = Stopwatch.StartNew();
             var storeVerified = await VerifyAndBindStoreMatchesAsync(
                 rawItems,
                 store,
                 request.ItemName,
                 storeGrounded,
+                enableLivePriceExtraction: _options.EnableLivePriceVerification && !legacyThinkingMatch,
+                metrics,
                 cancellationToken);
+            verifySw.Stop();
+            metrics.AddVerifyMs(verifySw.ElapsedMilliseconds);
 
             if (storeVerified.Count > 0)
             {
-                _logger.LogInformation(
-                    "Priority #{Priority} store {StoreName} yielded {Count} verified product match(es)",
-                    store.LookupPriority,
-                    store.Name,
-                    storeVerified.Count);
-
                 primaryStoreMatched ??= store;
                 verifiedPool.AddRange(storeVerified);
 
-                // Stop searching lower-priority stores once we have a verified primary store AND enough distinct alternatives
                 if (primaryStoreMatched is not null && verifiedPool.Count >= 3)
                 {
                     break;
                 }
-            }
-            else
-            {
-                _logger.LogInformation(
-                    "Priority #{Priority} store {StoreName} had 0 verified live product pages; moving to next priority store",
-                    store.LookupPriority,
-                    store.Name);
             }
         }
 
@@ -417,69 +548,745 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
         return new AiProductLookupResult(true, selected);
     }
 
+    private async Task<AiProductLookupResult> LookupGeminiSingleCallPerStoreAsync(
+        AiProductLookupRequest request,
+        LookupMetricsCollector metrics,
+        CancellationToken cancellationToken)
+    {
+        var orderedStores = request.OrderedStores
+            .OrderBy(s => s.LookupPriority)
+            .ThenBy(s => s.Name)
+            .ToList();
+
+        var verifiedPool = new List<AiProductMatchCandidate>();
+        StoreLookupTarget? primaryStoreMatched = null;
+
+        foreach (var store in orderedStores)
+        {
+            var storeVerified = await SearchSingleStoreOptimizedAsync(
+                request,
+                store,
+                spec: null,
+                includePhoto: true,
+                metrics,
+                cancellationToken);
+
+            if (storeVerified.Count > 0)
+            {
+                primaryStoreMatched ??= store;
+                verifiedPool.AddRange(storeVerified);
+
+                // Only short-circuit if we have a primary store AND enough genuinely matching options for the requested strategy
+                var desiredCount = request.SecondaryStrategy == SecondaryMatchStrategy.Both ? 3 : 2;
+                if (primaryStoreMatched is not null
+                    && verifiedPool.Count >= desiredCount
+                    && verifiedPool.All(m => m.ConfidenceScore >= 0.80m))
+                {
+                    break;
+                }
+            }
+        }
+
+        if (verifiedPool.Count == 0)
+        {
+            return new AiProductLookupResult(
+                false,
+                Array.Empty<AiProductMatchCandidate>(),
+                "No verified live product pages were found across any configured stores.");
+        }
+
+        var selected = SelectFinalMatches(verifiedPool, request.SecondaryStrategy);
+        return new AiProductLookupResult(true, selected);
+    }
+
+    private async Task<AiProductLookupResult> LookupGeminiVisionSpecParallelAsync(
+        AiProductLookupRequest request,
+        LookupMetricsCollector metrics,
+        CancellationToken cancellationToken)
+    {
+        var orderedStores = request.OrderedStores
+            .OrderBy(s => s.LookupPriority)
+            .ThenBy(s => s.Name)
+            .ToList();
+
+        // Stage 0: Extract canonical ItemSpecification ONCE (fast, minimal thinking, no search)
+        ItemSpecification? spec = null;
+        try
+        {
+            var visionSw = Stopwatch.StartNew();
+            var (extractedSpec, visionUsage) = await ExtractItemSpecificationAsync(request, cancellationToken);
+            visionSw.Stop();
+            metrics.AddVisionMs(visionSw.ElapsedMilliseconds);
+            metrics.AddTokens(visionUsage);
+            spec = extractedSpec;
+
+            if (spec is not null)
+            {
+                _logger.LogInformation(
+                    "Stage0 ItemSpec ({Ms}ms): local=\"{Local}\" | formFactor=\"{FormFactor}\" | specs=[{Specs}] | disqualifiers=[{Disq}] | queries=[{Queries}]",
+                    visionSw.ElapsedMilliseconds,
+                    spec.CanonicalNameLocal,
+                    spec.RequiredFormFactor,
+                    string.Join(", ", spec.CriticalSpecs),
+                    string.Join("; ", spec.DisqualifyingSubstitutes),
+                    string.Join(" | ", spec.StoreSearchQueries));
+            }
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex, "Stage0 ItemSpecification extraction failed; falling back to direct store prompts");
+        }
+
+        // Stage 1: Parallel text-only grounded searches across top-N priority stores (bounded concurrency)
+        var batchSize = Math.Clamp(_options.MaxParallelStores, 1, 5);
+        var verifiedPool = new List<AiProductMatchCandidate>();
+        var textOnlyRequest = request with { PhotoBytes = null, PhotoContentType = null };
+
+        for (var offset = 0; offset < orderedStores.Count; offset += batchSize)
+        {
+            var batch = orderedStores.Skip(offset).Take(batchSize).ToList();
+            var batchTasks = batch.Select(store => SearchSingleStoreOptimizedAsync(
+                spec is not null ? textOnlyRequest : request,
+                store,
+                spec,
+                includePhoto: spec is null,
+                metrics,
+                cancellationToken));
+
+            var batchResults = await Task.WhenAll(batchTasks);
+            foreach (var storeMatches in batchResults)
+            {
+                verifiedPool.AddRange(storeMatches);
+            }
+
+            if (verifiedPool.Count > 0)
+            {
+                break;
+            }
+        }
+
+        if (verifiedPool.Count == 0)
+        {
+            return new AiProductLookupResult(
+                false,
+                Array.Empty<AiProductMatchCandidate>(),
+                "No verified live product pages were found across any configured stores.");
+        }
+
+        var selected = SelectFinalMatches(verifiedPool, request.SecondaryStrategy);
+        return new AiProductLookupResult(true, selected);
+    }
+
+    private async Task<AiProductLookupResult> LookupGeminiSingleMultiStoreAsync(
+        AiProductLookupRequest request,
+        LookupMetricsCollector metrics,
+        CancellationToken cancellationToken)
+    {
+        var orderedStores = request.OrderedStores
+            .OrderBy(s => s.LookupPriority)
+            .ThenBy(s => s.Name)
+            .Take(Math.Clamp(_options.MaxParallelStores, 1, 5))
+            .ToList();
+
+        foreach (var _ in orderedStores)
+        {
+            metrics.IncrementStoresSearched();
+        }
+
+        var countryName = ResolveCountryName(request.CountryCode);
+        var prompt = AiLookupPrompts.BuildMultiStoreGroundedPrompt(
+            request,
+            orderedStores,
+            countryName,
+            spec: null,
+            GetRegistrableDomain);
+        var systemInstruction = AiLookupPrompts.BuildStoreSearchSystemInstruction();
+        var schema = AiLookupPrompts.BuildStoreMatchesSchema(requireStoreConfigId: true);
+
+        var searchSw = Stopwatch.StartNew();
+        var searchRes = await CallGeminiGroundedSearchAsync(
+            request,
+            prompt,
+            systemInstruction,
+            includePhoto: true,
+            responseSchema: schema,
+            temperature: 0.0,
+            legacyThinkingMatch: false,
+            useUrlContext: _options.EnableGeminiUrlContext,
+            cancellationToken);
+        searchSw.Stop();
+        metrics.AddSearchMs(searchSw.ElapsedMilliseconds);
+        metrics.AddTokens(searchRes.Usage);
+        metrics.AddQueries(searchRes.SearchQueries);
+        metrics.AddGroundedChunks(searchRes.GroundedSources.Count);
+
+        var rawItems = DeserializeMatchItems(ExtractJsonObject(searchRes.Text));
+        var storeById = orderedStores.ToDictionary(s => s.StoreConfigId);
+
+        var verifySw = Stopwatch.StartNew();
+        var verifiedPool = new List<AiProductMatchCandidate>();
+        foreach (var group in rawItems.GroupBy(i => i.StoreConfigId))
+        {
+            var store = storeById.TryGetValue(group.Key, out var matchedStore)
+                ? matchedStore
+                : orderedStores.FirstOrDefault(s =>
+                      group.Any(i => !string.IsNullOrWhiteSpace(i.ProductUrl)
+                                     && IsSameStoreBrand(i.ProductUrl!, GetRegistrableDomain(s.BaseUrl), s.Name)))
+                  ?? orderedStores[0];
+
+            var storeDomain = GetRegistrableDomain(store.BaseUrl);
+            var storeGrounded = FilterStoreGroundedSources(searchRes.GroundedSources, storeDomain, store.Name);
+            var verified = await VerifyAndBindStoreMatchesAsync(
+                group.ToList(),
+                store,
+                request.ItemName,
+                storeGrounded,
+                enableLivePriceExtraction: _options.EnableLivePriceVerification,
+                metrics,
+                cancellationToken);
+            verifiedPool.AddRange(verified);
+        }
+
+        verifySw.Stop();
+        metrics.AddVerifyMs(verifySw.ElapsedMilliseconds);
+
+        if (verifiedPool.Count == 0)
+        {
+            return new AiProductLookupResult(
+                false,
+                Array.Empty<AiProductMatchCandidate>(),
+                "No verified live product pages were found across any configured stores.");
+        }
+
+        return new AiProductLookupResult(true, SelectFinalMatches(verifiedPool, request.SecondaryStrategy));
+    }
+
+    private async Task<List<AiProductMatchCandidate>> SearchSingleStoreOptimizedAsync(
+        AiProductLookupRequest request,
+        StoreLookupTarget store,
+        ItemSpecification? spec,
+        bool includePhoto,
+        LookupMetricsCollector metrics,
+        CancellationToken cancellationToken)
+    {
+        metrics.IncrementStoresSearched();
+        var storeDomain = GetRegistrableDomain(store.BaseUrl);
+        var countryName = ResolveCountryName(request.CountryCode);
+        var systemInstruction = AiLookupPrompts.BuildStoreSearchSystemInstruction();
+
+        IReadOnlyList<AiMatchJsonItem> rawItems = Array.Empty<AiMatchJsonItem>();
+        List<GroundedWebSource> storeGrounded;
+
+        if (!_options.ForceTwoStepExtraction)
+        {
+            // Attempt 1-call grounded structured output (eliminates Step 2 round-trip completely)
+            try
+            {
+                var sw = Stopwatch.StartNew();
+                var structuredPrompt = AiLookupPrompts.BuildSingleStoreStructuredPrompt(
+                    request,
+                    store,
+                    storeDomain,
+                    countryName,
+                    spec);
+                var searchRes = await CallGeminiGroundedSearchAsync(
+                    request,
+                    structuredPrompt,
+                    systemInstruction,
+                    includePhoto,
+                    responseSchema: AiLookupPrompts.BuildStoreMatchesSchema(requireStoreConfigId: false),
+                    temperature: 0.0,
+                    legacyThinkingMatch: false,
+                    useUrlContext: _options.EnableGeminiUrlContext,
+                    cancellationToken);
+                sw.Stop();
+                metrics.AddSearchMs(sw.ElapsedMilliseconds);
+                metrics.AddTokens(searchRes.Usage);
+                metrics.AddQueries(searchRes.SearchQueries);
+                metrics.AddGroundedChunks(searchRes.GroundedSources.Count);
+
+                // Zero-query safety retry: if the model skipped google_search completely (0 queries & 0 grounded chunks),
+            // retry once with a short broadened site:{domain} query so transient non-search abstentions don't drop recall.
+            if (searchRes.SearchQueries.Count == 0 && searchRes.GroundedSources.Count == 0)
+            {
+                var shortQuery = spec?.StoreSearchQueries.FirstOrDefault()
+                                 ?? spec?.CanonicalNameLocal
+                                 ?? request.ItemName;
+                var retryPrompt = $"""
+                    Use Google Search right now with query: site:{storeDomain} {shortQuery}
+                    Find 0 to 3 functionally equivalent products on {storeDomain} ({store.Name}, {countryName}) for "{spec?.CanonicalNameLocal ?? request.ItemName}" (form factor: {spec?.RequiredFormFactor ?? request.ItemName}).
+                    Do NOT return wrong categories ({(spec is not null ? string.Join("; ", spec.DisqualifyingSubstitutes) : "accessories")}).
+                    If truly none exist on {storeDomain} after searching, reply: NONE_FOUND.
+                    Otherwise output one line per product:
+                    MATCH: <exact product title> || SKU: <code or N/A> || PRICE: <number> || CURRENCY: USD || PACK: 1 || CATEGORY: <PrimaryPriority|Cheapest|BestQuality> || CONF: <0.50-0.99> || URL: <exact product page url on {storeDomain} or NONE> || REASON: <brief match>
+                    """;
+
+                var retrySw = Stopwatch.StartNew();
+                searchRes = await CallGeminiGroundedSearchAsync(
+                    request,
+                    retryPrompt,
+                    systemInstruction,
+                    includePhoto: false,
+                    responseSchema: null,
+                    temperature: 0.1,
+                    legacyThinkingMatch: false,
+                    useUrlContext: _options.EnableGeminiUrlContext,
+                    cancellationToken);
+                retrySw.Stop();
+                metrics.AddSearchMs(retrySw.ElapsedMilliseconds);
+                metrics.AddTokens(searchRes.Usage);
+                metrics.AddQueries(searchRes.SearchQueries);
+                metrics.AddGroundedChunks(searchRes.GroundedSources.Count);
+            }
+
+            storeGrounded = FilterStoreGroundedSources(searchRes.GroundedSources, storeDomain, store.Name);
+                var inlineUrls = ExtractUrlsFromText(searchRes.Text)
+                    .Where(u => IsValidProductPageUrl(u) && IsSameStoreBrand(u, storeDomain, store.Name))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                LogStep1Summary(store, searchRes.SearchQueries, searchRes.GroundedSources.Count, storeGrounded, inlineUrls, searchRes.Text);
+
+                rawItems = DeserializeMatchItems(ExtractJsonObject(searchRes.Text));
+
+                // If single-call succeeded cleanly (either returned valid items or explicitly returned {"matches": []} with 0 grounded items)
+                if (rawItems.Count > 0 || (storeGrounded.Count == 0 && inlineUrls.Count == 0))
+                {
+                    var verifySw = Stopwatch.StartNew();
+                    var verified = await VerifyAndBindStoreMatchesAsync(
+                        rawItems,
+                        store,
+                        spec?.CanonicalNameLocal ?? request.ItemName,
+                        storeGrounded,
+                        enableLivePriceExtraction: _options.EnableLivePriceVerification,
+                        metrics,
+                        cancellationToken);
+                    verifySw.Stop();
+                    metrics.AddVerifyMs(verifySw.ElapsedMilliseconds);
+                    return verified;
+                }
+
+                // If grounded chunks existed but JSON had 0 items, either the store genuinely had no form-factor match
+                // (model abstained cleanly!) OR JSON failed to parse. If text was valid JSON {"matches":[]}, respect abstention!
+                if (IsExplicitEmptyMatchesJson(searchRes.Text))
+                {
+                    return new List<AiProductMatchCandidate>();
+                }
+            }
+            catch (HttpRequestException ex) when (ex.Message.Contains("response_mime_type", StringComparison.OrdinalIgnoreCase)
+                                                  || ex.Message.Contains("response_schema", StringComparison.OrdinalIgnoreCase)
+                                                  || ex.Message.Contains("Tool use with", StringComparison.OrdinalIgnoreCase)
+                                                  || ex.Message.Contains("controlled generation", StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogInformation(
+                    "Model {Model} rejected combined google_search + responseSchema; falling back to concise 2-step extraction for {Store}",
+                    request.Provider.ModelName,
+                    store.Name);
+            }
+            catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogWarning("Priority #{Priority} store {StoreName} timed out during single-call Gemini search", store.LookupPriority, store.Name);
+                return new List<AiProductMatchCandidate>();
+            }
+        }
+
+        // Concise 2-step fallback (also explicitly exercised by V5)
+        try
+        {
+            var sw = Stopwatch.StartNew();
+            var researchPrompt = AiLookupPrompts.BuildSingleStoreConciseResearchPrompt(
+                request,
+                store,
+                storeDomain,
+                countryName,
+                spec);
+            var searchRes = await CallGeminiGroundedSearchAsync(
+                request,
+                researchPrompt,
+                systemInstruction,
+                includePhoto,
+                responseSchema: null,
+                temperature: 0.1,
+                legacyThinkingMatch: false,
+                useUrlContext: _options.EnableGeminiUrlContext,
+                cancellationToken);
+            sw.Stop();
+            metrics.AddSearchMs(sw.ElapsedMilliseconds);
+            metrics.AddTokens(searchRes.Usage);
+            metrics.AddQueries(searchRes.SearchQueries);
+            metrics.AddGroundedChunks(searchRes.GroundedSources.Count);
+
+            // Zero-query safety retry: if the model skipped google_search completely (0 queries & 0 grounded chunks),
+            // retry once with a short broadened site:{domain} query so transient non-search abstentions don't drop recall.
+            if (searchRes.SearchQueries.Count == 0 && searchRes.GroundedSources.Count == 0)
+            {
+                var shortQuery = spec?.StoreSearchQueries.FirstOrDefault()
+                                 ?? spec?.CanonicalNameLocal
+                                 ?? request.ItemName;
+                var retryPrompt = $"""
+                    Use Google Search right now with query: site:{storeDomain} {shortQuery}
+                    Find 0 to 3 functionally equivalent products on {storeDomain} ({store.Name}, {countryName}) for "{spec?.CanonicalNameLocal ?? request.ItemName}" (form factor: {spec?.RequiredFormFactor ?? request.ItemName}).
+                    Do NOT return wrong categories ({(spec is not null ? string.Join("; ", spec.DisqualifyingSubstitutes) : "accessories")}).
+                    If truly none exist on {storeDomain} after searching, reply: NONE_FOUND.
+                    Otherwise output one line per product:
+                    MATCH: <exact product title> || SKU: <code or N/A> || PRICE: <number> || CURRENCY: USD || PACK: 1 || CATEGORY: <PrimaryPriority|Cheapest|BestQuality> || CONF: <0.50-0.99> || URL: <exact product page url on {storeDomain} or NONE> || REASON: <brief match>
+                    """;
+
+                var retrySw = Stopwatch.StartNew();
+                searchRes = await CallGeminiGroundedSearchAsync(
+                    request,
+                    retryPrompt,
+                    systemInstruction,
+                    includePhoto: false,
+                    responseSchema: null,
+                    temperature: 0.1,
+                    legacyThinkingMatch: false,
+                    useUrlContext: _options.EnableGeminiUrlContext,
+                    cancellationToken);
+                retrySw.Stop();
+                metrics.AddSearchMs(retrySw.ElapsedMilliseconds);
+                metrics.AddTokens(searchRes.Usage);
+                metrics.AddQueries(searchRes.SearchQueries);
+                metrics.AddGroundedChunks(searchRes.GroundedSources.Count);
+            }
+
+            storeGrounded = FilterStoreGroundedSources(searchRes.GroundedSources, storeDomain, store.Name);
+            var inlineUrls = ExtractUrlsFromText(searchRes.Text)
+                .Where(u => IsValidProductPageUrl(u) && IsSameStoreBrand(u, storeDomain, store.Name))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            LogStep1Summary(store, searchRes.SearchQueries, searchRes.GroundedSources.Count, storeGrounded, inlineUrls, searchRes.Text);
+
+            if (string.IsNullOrWhiteSpace(searchRes.Text)
+                || searchRes.Text.Contains("NONE_FOUND", StringComparison.OrdinalIgnoreCase)
+                || (storeGrounded.Count == 0 && inlineUrls.Count == 0))
+            {
+                return new List<AiProductMatchCandidate>();
+            }
+
+            var allowedUrlPool = storeGrounded
+                .Select(g => g.Url)
+                .Concat(inlineUrls)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(12)
+                .ToList();
+
+            // Zero-LLM fast path: parse pipe-delimited MATCH: lines deterministically (0 ms, 0 extra tokens)
+            // while retaining 100% of Google Search groundingMetadata.groundingChunks!
+            if (_options.EnableCompactLineParser)
+            {
+                var compactParsed = AiLookupPrompts.TryParseCompactMatchLines(searchRes.Text);
+                if (compactParsed.Count > 0)
+                {
+                    rawItems = compactParsed.Select(c => new AiMatchJsonItem
+                    {
+                        StoreConfigId = store.StoreConfigId,
+                        ProductTitle = c.ProductTitle,
+                        ProductSku = c.ProductSku,
+                        ProductUrl = c.ProductUrl,
+                        Price = c.Price,
+                        CurrencyCode = c.CurrencyCode,
+                        PackQuantity = c.PackQuantity,
+                        FormFactorMatches = true,
+                        MatchCategory = c.MatchCategory,
+                        ConfidenceScore = c.ConfidenceScore,
+                        AiReasoning = c.AiReasoning,
+                    }).ToList();
+                }
+            }
+
+            if (rawItems.Count == 0)
+            {
+                var extractSw = Stopwatch.StartNew();
+                var extractionPrompt = AiLookupPrompts.BuildStrictExtractionPrompt(request, store, searchRes.Text, allowedUrlPool, spec);
+                var extractRequest = string.IsNullOrWhiteSpace(_options.ExtractionModelOverride)
+                    ? request
+                    : request with { Provider = request.Provider with { ModelName = _options.ExtractionModelOverride.Trim() } };
+
+                var (structuredJson, extractUsage) = await CallGeminiStructuredJsonAsync(
+                    extractRequest,
+                    extractionPrompt,
+                    systemInstruction: "You are a strict JSON extractor. Follow the schema and anti-drift rules exactly.",
+                    responseSchema: AiLookupPrompts.BuildStoreMatchesSchema(requireStoreConfigId: false),
+                    legacyThinkingMatch: false,
+                    cancellationToken);
+                extractSw.Stop();
+                metrics.AddExtractMs(extractSw.ElapsedMilliseconds);
+                metrics.AddTokens(extractUsage);
+
+                rawItems = DeserializeMatchItems(ExtractJsonObject(structuredJson));
+            }
+
+            var verifySw = Stopwatch.StartNew();
+            var verified = await VerifyAndBindStoreMatchesAsync(
+                rawItems,
+                store,
+                spec?.CanonicalNameLocal ?? request.ItemName,
+                storeGrounded,
+                enableLivePriceExtraction: _options.EnableLivePriceVerification,
+                metrics,
+                cancellationToken);
+            verifySw.Stop();
+            metrics.AddVerifyMs(verifySw.ElapsedMilliseconds);
+            return verified;
+        }
+        catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning("Priority #{Priority} store {StoreName} timed out during 2-step Gemini search", store.LookupPriority, store.Name);
+            return new List<AiProductMatchCandidate>();
+        }
+    }
+
+    private async Task<(ItemSpecification? Spec, GeminiTokenUsage Usage)> ExtractItemSpecificationAsync(
+        AiProductLookupRequest request,
+        CancellationToken cancellationToken)
+    {
+        var countryName = ResolveCountryName(request.CountryCode);
+        var systemInstruction = AiLookupPrompts.BuildVisionSpecSystemInstruction(request.CountryCode, countryName);
+        var userPrompt = AiLookupPrompts.BuildVisionSpecUserPrompt(request, countryName);
+
+        using var client = _httpClientFactory.CreateClient("AiProviders");
+        client.Timeout = TimeSpan.FromSeconds(Math.Clamp(_options.HttpTimeoutSeconds, 10, 120));
+
+        var baseUrl = (request.Provider.BaseUrl ?? "https://generativelanguage.googleapis.com").TrimEnd('/');
+        var url = $"{baseUrl}/v1beta/models/{Uri.EscapeDataString(request.Provider.ModelName)}:generateContent";
+
+        var parts = new List<object> { new { text = userPrompt } };
+        if (request.PhotoBytes is { Length: > 0 } && !string.IsNullOrWhiteSpace(request.PhotoContentType))
+        {
+            parts.Add(new
+            {
+                inline_data = new
+                {
+                    mime_type = request.PhotoContentType,
+                    data = Convert.ToBase64String(request.PhotoBytes),
+                },
+            });
+        }
+
+        var generationConfig = BuildGeminiGenerationConfig(
+            request.Provider.ModelName,
+            temperature: 0.0,
+            jsonMode: true,
+            minimalThinking: true,
+            legacyThinkingMatch: false,
+            responseSchema: AiLookupPrompts.BuildItemSpecificationSchema(),
+            maxOutputTokens: 768);
+
+        var (statusCode, rawBody) = await SendGeminiWithThinkingFallbackAsync(
+            client,
+            url,
+            request.Provider.ApiKey,
+            systemInstruction,
+            parts,
+            tools: null,
+            generationConfig,
+            fallbackConfig: new Dictionary<string, object>
+            {
+                ["temperature"] = 0.0,
+                ["responseMimeType"] = "application/json",
+                ["responseSchema"] = AiLookupPrompts.BuildItemSpecificationSchema(),
+                ["maxOutputTokens"] = 768,
+            },
+            request.Provider.ModelName,
+            cancellationToken);
+
+        if ((int)statusCode < 200 || (int)statusCode >= 300)
+        {
+            var errMsg = ExtractProviderErrorMessage(rawBody);
+            throw new HttpRequestException(errMsg is null ? $"Gemini HTTP {(int)statusCode}" : $"Gemini HTTP {(int)statusCode}: {errMsg}");
+        }
+
+        using var doc = JsonDocument.Parse(rawBody);
+        var usage = ExtractTokenUsage(doc.RootElement);
+        if (!doc.RootElement.TryGetProperty("candidates", out var candidates) || candidates.GetArrayLength() == 0)
+        {
+            return (null, usage);
+        }
+
+        var text = ExtractCandidateText(candidates[0]);
+        var json = ExtractJsonObject(text);
+        var spec = JsonSerializer.Deserialize<ItemSpecification>(json, JsonOptions);
+        return (spec, usage);
+    }
+
+    private static List<GroundedWebSource> FilterStoreGroundedSources(
+        IReadOnlyList<GroundedWebSource> groundedSources,
+        string storeDomain,
+        string storeName) =>
+        groundedSources
+            .Where(g => IsSameStoreBrand(g.Url, storeDomain, storeName)
+                        || IsSameStoreBrand($"https://{g.Title.Trim()}", storeDomain, storeName)
+                        || g.Title.Contains(storeDomain, StringComparison.OrdinalIgnoreCase)
+                        || (storeName.Length >= 4 && g.Title.Contains(storeName, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+
+    private void LogStep1Summary(
+        StoreLookupTarget store,
+        IReadOnlyList<string> searchQueries,
+        int totalGrounded,
+        List<GroundedWebSource> storeGrounded,
+        List<string> inlineStoreUrls,
+        string researchText)
+    {
+        var preview = string.IsNullOrWhiteSpace(researchText)
+            ? "(empty)"
+            : researchText.ReplaceLineEndings(" ").Trim();
+        if (preview.Length > 280)
+        {
+            preview = preview[..280] + "...";
+        }
+
+        _logger.LogInformation(
+            "Priority #{Priority} store {StoreName}: queries=[{Queries}], totalGrounded={TotalGrounded}, storeGrounded={GroundedCount}, inlineUrls={InlineCount} [{Urls}] | text=\"{Preview}\"",
+            store.LookupPriority,
+            store.Name,
+            string.Join(" | ", searchQueries.Take(4)),
+            totalGrounded,
+            storeGrounded.Count,
+            inlineStoreUrls.Count,
+            string.Join(" | ", storeGrounded.Take(5).Select(g => $"{g.Title}=>{g.Url}")),
+            preview);
+    }
+
+    private static bool IsExplicitEmptyMatchesJson(string rawText)
+    {
+        var extracted = ExtractJsonObject(rawText);
+        if (extracted == "{}")
+        {
+            return false;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(extracted);
+            return doc.RootElement.TryGetProperty("matches", out var m)
+                   && m.ValueKind == JsonValueKind.Array
+                   && m.GetArrayLength() == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private async Task<List<AiProductMatchCandidate>> VerifyAndBindStoreMatchesAsync(
         IReadOnlyList<AiMatchJsonItem> rawItems,
         StoreLookupTarget store,
         string fallbackTitle,
         IReadOnlyList<GroundedWebSource> storeGrounded,
+        bool enableLivePriceExtraction,
+        LookupMetricsCollector metrics,
         CancellationToken cancellationToken)
     {
-        var verified = new List<AiProductMatchCandidate>();
-        var usedUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Filter out non-positive prices and items explicitly flagged as form-factor mismatches by the model
+        var eligible = rawItems
+            .Where(i => i.Price > 0 && i.FormFactorMatches != false)
+            .Take(5)
+            .ToList();
 
-        foreach (var item in rawItems)
+        if (eligible.Count == 0)
         {
-            if (item.Price <= 0)
-            {
-                continue;
-            }
+            return new List<AiProductMatchCandidate>();
+        }
 
+        // Verify candidate URLs concurrently (deduplicating URLs afterward)
+        var tasks = eligible.Select(async item =>
+        {
             var title = string.IsNullOrWhiteSpace(item.ProductTitle) ? fallbackTitle : item.ProductTitle.Trim();
             var sku = string.IsNullOrWhiteSpace(item.ProductSku) ? "N/A" : item.ProductSku.Trim();
+            var localUsed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            var resolved = await ResolveAndVerifyStoreUrlAsync(
+            var (resolvedUrl, liveMeta) = await ResolveAndVerifyStoreUrlAsync(
                 item.ProductUrl,
                 store,
                 title,
                 sku,
                 storeGrounded,
-                usedUrls,
+                localUsed,
+                enableLivePriceExtraction,
                 cancellationToken);
 
-            if (resolved is null)
+            if (resolvedUrl is null)
             {
-                continue;
+                return null;
             }
 
-            usedUrls.Add(resolved);
-            verified.Add(new AiProductMatchCandidate(
+            var finalPrice = Math.Round(item.Price, 2);
+            var finalCurrency = string.IsNullOrWhiteSpace(item.CurrencyCode) ? "USD" : item.CurrencyCode.ToUpperInvariant();
+            var finalSku = sku;
+            var reasoning = string.IsNullOrWhiteSpace(item.AiReasoning)
+                ? $"Verified product page on {store.Name}."
+                : item.AiReasoning.Trim();
+
+            if (liveMeta is not null)
+            {
+                if (liveMeta.Price.HasValue && liveMeta.Price.Value > 0)
+                {
+                    metrics.IncrementLivePriceVerified();
+                    finalPrice = liveMeta.Price.Value;
+                    if (!string.IsNullOrWhiteSpace(liveMeta.CurrencyCode))
+                    {
+                        finalCurrency = liveMeta.CurrencyCode;
+                    }
+                }
+
+                if (finalSku == "N/A" && !string.IsNullOrWhiteSpace(liveMeta.Sku))
+                {
+                    finalSku = liveMeta.Sku;
+                }
+
+                if (liveMeta.IsInStock == false)
+                {
+                    reasoning = $"{reasoning} (Out of stock on store page)";
+                }
+            }
+
+            if (item.PackQuantity is > 1 && !reasoning.Contains("pack", StringComparison.OrdinalIgnoreCase) && !reasoning.Contains("set", StringComparison.OrdinalIgnoreCase))
+            {
+                reasoning = $"{reasoning} (Pack of {item.PackQuantity.Value})";
+            }
+
+            return new AiProductMatchCandidate(
                 StoreConfigId: store.StoreConfigId,
                 StoreName: store.Name,
                 StorePriority: store.LookupPriority,
                 ProductTitle: title,
-                ProductSku: sku,
-                ProductUrl: resolved,
-                Price: Math.Round(item.Price, 2),
-                CurrencyCode: string.IsNullOrWhiteSpace(item.CurrencyCode) ? "USD" : item.CurrencyCode.ToUpperInvariant(),
+                ProductSku: finalSku,
+                ProductUrl: resolvedUrl,
+                Price: finalPrice,
+                CurrencyCode: finalCurrency,
                 MatchCategory: item.MatchCategory is "PrimaryPriority" or "Cheapest" or "BestQuality"
                     ? item.MatchCategory
                     : "PrimaryPriority",
                 ConfidenceScore: Math.Clamp(item.ConfidenceScore <= 0 ? 0.85m : item.ConfidenceScore, 0.01m, 1.00m),
-                AiReasoning: string.IsNullOrWhiteSpace(item.AiReasoning)
-                    ? $"Verified product page on {store.Name}."
-                    : item.AiReasoning.Trim()));
+                AiReasoning: reasoning);
+        });
+
+        var resolvedCandidates = await Task.WhenAll(tasks);
+
+        var verified = new List<AiProductMatchCandidate>();
+        var usedUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var candidate in resolvedCandidates)
+        {
+            if (candidate is not null && usedUrls.Add(candidate.ProductUrl))
+            {
+                verified.Add(candidate);
+            }
         }
 
         return verified;
     }
 
-    private async Task<string?> ResolveAndVerifyStoreUrlAsync(
+    private async Task<(string? Url, LiveProductPageMetadata? Metadata)> ResolveAndVerifyStoreUrlAsync(
         string? modelUrl,
         StoreLookupTarget store,
         string productTitle,
         string productSku,
         IReadOnlyList<GroundedWebSource> storeGrounded,
         HashSet<string> usedUrls,
+        bool enableLivePriceExtraction,
         CancellationToken cancellationToken)
     {
         var storeDomain = GetRegistrableDomain(store.BaseUrl);
@@ -497,14 +1304,14 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
         {
             var trimmed = modelUrl!.Trim();
             var isGrounded = groundedSet.Contains(trimmed);
-            if (await VerifyLiveProductPageAsync(trimmed, isGrounded, cancellationToken))
+            var liveCheck = await VerifyLiveProductPageAsync(trimmed, isGrounded, enableLivePriceExtraction, cancellationToken);
+            if (liveCheck.IsValid)
             {
-                return trimmed;
+                return (trimmed, liveCheck.Metadata);
             }
         }
 
-        // 2. Try to bind to a Google-grounded product page on this store that actually matches THIS item
-        //    (never bind a URL with a conflicting numeric SKU/ID or non-product blog/category pages).
+        // 2. Bind to a Google-grounded product page on this store that actually matches THIS item.
         var productCandidates = storeGrounded
             .Where(g => !usedUrls.Contains(g.Url)
                         && (LooksLikeProductPage(g.Url) || IsGroundingRedirectUrl(g.Url))
@@ -522,37 +1329,47 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
 
         foreach (var candidate in productCandidates.Take(3))
         {
-            if (IsGroundingRedirectUrl(candidate.Source.Url)
-                || await VerifyLiveProductPageAsync(candidate.Source.Url, isGrounded: true, cancellationToken))
+            if (IsGroundingRedirectUrl(candidate.Source.Url))
             {
-                return candidate.Source.Url;
+                return (candidate.Source.Url, null);
+            }
+
+            var liveCheck = await VerifyLiveProductPageAsync(candidate.Source.Url, isGrounded: true, enableLivePriceExtraction, cancellationToken);
+            if (liveCheck.IsValid)
+            {
+                return (candidate.Source.Url, liveCheck.Metadata);
             }
         }
 
-        // 3. If the product has a known numeric SKU from Step 1 (e.g. Freund 629006), test the store's canonical SKU URL live.
+        // 3. If the product has a known numeric SKU, test the store's canonical SKU URL live.
         if (!string.IsNullOrWhiteSpace(skuId))
         {
             var canonicalSkuUrl = BuildCanonicalSkuUrl(store.BaseUrl, skuId);
-            if (canonicalSkuUrl is not null
-                && !usedUrls.Contains(canonicalSkuUrl)
-                && await VerifyLiveProductPageAsync(canonicalSkuUrl, isGrounded: false, cancellationToken))
+            if (canonicalSkuUrl is not null && !usedUrls.Contains(canonicalSkuUrl))
             {
-                return canonicalSkuUrl;
+                var liveCheck = await VerifyLiveProductPageAsync(canonicalSkuUrl, isGrounded: false, enableLivePriceExtraction, cancellationToken);
+                if (liveCheck.IsValid)
+                {
+                    return (canonicalSkuUrl, liveCheck.Metadata);
+                }
             }
         }
 
-        // 4. Never attach another product's URL! If Step 1 genuinely grounded this store and we have a SKU or title,
-        //    link directly to the store's search page for that exact SKU so the user lands on the right item.
+        // 4. Never attach another product's URL; fall back to the store's SKU search page ONLY if it resolves live (not 404).
         if (storeGrounded.Count > 0 && !string.IsNullOrWhiteSpace(skuId))
         {
             var skuSearchUrl = BuildStoreSearchUrl(store.BaseUrl, skuId);
             if (!usedUrls.Contains(skuSearchUrl))
             {
-                return skuSearchUrl;
+                var searchCheck = await VerifyLiveProductPageAsync(skuSearchUrl, isGrounded: false, extractLiveMetadata: false, cancellationToken);
+                if (searchCheck.IsValid)
+                {
+                    return (skuSearchUrl, null);
+                }
             }
         }
 
-        return null;
+        return (null, null);
     }
 
     public static bool HasConflictingProductId(string candidateUrl, string? productSku)
@@ -568,13 +1385,37 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
             return false;
         }
 
-        var urlId = ExtractNumericHint(uri.AbsolutePath);
+        var urlId = ExtractUrlProductId(uri.AbsolutePath);
         if (string.IsNullOrWhiteSpace(urlId))
         {
             return false;
         }
 
         return !string.Equals(urlId, skuId, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static string? ExtractUrlProductId(string absolutePath)
+    {
+        if (string.IsNullOrWhiteSpace(absolutePath))
+        {
+            return null;
+        }
+
+        // Prefer dedicated product ID segments (/producto/427961/..., /producto/.../629006, /p/123456)
+        // so technical specs like 3000k, 6500k, 1800w, or years in slugs never cause false conflicts.
+        var dedicated = UrlProductIdRegex().Match(absolutePath);
+        if (dedicated.Success)
+        {
+            return dedicated.Groups["id"].Value;
+        }
+
+        var trailing = TrailingPathIdRegex().Match(absolutePath);
+        if (trailing.Success)
+        {
+            return trailing.Groups["id"].Value;
+        }
+
+        return null;
     }
 
     private static string? BuildCanonicalSkuUrl(string storeBaseUrl, string skuId)
@@ -624,32 +1465,33 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
         return hits;
     }
 
-    private async Task<bool> VerifyLiveProductPageAsync(
+    private async Task<LiveVerificationResult> VerifyLiveProductPageAsync(
         string url,
         bool isGrounded,
+        bool extractLiveMetadata,
         CancellationToken cancellationToken)
     {
         if (!IsValidProductPageUrl(url))
         {
-            return false;
+            return new LiveVerificationResult(false, null);
         }
 
         try
         {
-            using var handler = new HttpClientHandler { AllowAutoRedirect = false };
-            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
-            client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+            using var client = _httpClientFactory.CreateClient("StoreVerifier");
+            client.Timeout = TimeSpan.FromSeconds(5);
 
             var current = new Uri(url);
             for (var hop = 0; hop < 3; hop++)
             {
                 using var req = new HttpRequestMessage(HttpMethod.Get, current);
+                req.Headers.UserAgent.ParseAdd("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
                 using var res = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
                 var status = (int)res.StatusCode;
 
                 if (status is 404 or 410 || status >= 500)
                 {
-                    return false;
+                    return new LiveVerificationResult(false, null);
                 }
 
                 if (status is >= 300 and < 400 && res.Headers.Location is { } location)
@@ -657,7 +1499,7 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
                     var nextUri = location.IsAbsoluteUri ? location : new Uri(current, location);
                     if (IsDeadRedirectTarget(nextUri))
                     {
-                        return false;
+                        return new LiveVerificationResult(false, null);
                     }
 
                     current = nextUri;
@@ -666,9 +1508,9 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
 
                 if (status is 403 or 429)
                 {
-                    // Stores behind Cloudflare WAF (e.g. Vidrí) return 403 to non-browser HTTP clients;
+                    // Stores behind Cloudflare WAF return 403 to non-browser HTTP clients;
                     // allow ONLY if Google Search actually grounded this exact URL.
-                    return isGrounded;
+                    return new LiveVerificationResult(isGrounded, null);
                 }
 
                 if (status is >= 200 and < 300)
@@ -677,23 +1519,52 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
                     if (!string.IsNullOrWhiteSpace(mediaType)
                         && mediaType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
                     {
-                        return false;
+                        return new LiveVerificationResult(false, null);
                     }
 
-                    return true;
+                    LiveProductPageMetadata? metadata = null;
+                    if (extractLiveMetadata
+                        && (string.IsNullOrWhiteSpace(mediaType) || mediaType.Contains("html", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        try
+                        {
+                            var html = await ReadBoundedHtmlAsync(res.Content, maxBytes: 131_072, cancellationToken);
+                            metadata = LivePageMetadataExtractor.Extract(html);
+                        }
+                        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                        {
+                            _logger.LogDebug(ex, "Could not parse live HTML metadata for {Url}", url);
+                        }
+                    }
+
+                    return new LiveVerificationResult(true, metadata);
                 }
 
-                return false;
+                return new LiveVerificationResult(false, null);
             }
 
-            return false;
+            return new LiveVerificationResult(false, null);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            // Network timeout on bot-filtered store: accept only if Google grounded it
             _logger.LogDebug(ex, "Live URL verification timed out for {Url}", url);
-            return isGrounded;
+            return new LiveVerificationResult(isGrounded, null);
         }
+    }
+
+    private static async Task<string> ReadBoundedHtmlAsync(HttpContent content, int maxBytes, CancellationToken cancellationToken)
+    {
+        await using var stream = await content.ReadAsStreamAsync(cancellationToken);
+        var buffer = new byte[Math.Min(maxBytes, 16_384)];
+        using var mem = new MemoryStream();
+        int read;
+        while (mem.Length < maxBytes
+               && (read = await stream.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, maxBytes - mem.Length)), cancellationToken)) > 0)
+        {
+            mem.Write(buffer, 0, read);
+        }
+
+        return Encoding.UTF8.GetString(mem.ToArray());
     }
 
     public static bool IsDeadRedirectTarget(Uri uri)
@@ -751,8 +1622,21 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
         IReadOnlyList<AiProductMatchCandidate> verifiedPool,
         SecondaryMatchStrategy strategy)
     {
-        var distinct = verifiedPool
+        // Deduplicate by both canonical (StoreConfigId, SKU) and ProductUrl so alternate URL paths
+        // for the same SKU (e.g. /producto/slug/123456 vs /producto/123456) never appear twice.
+        var distinctByUrl = verifiedPool
             .GroupBy(m => m.ProductUrl, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.OrderBy(x => x.StorePriority).ThenByDescending(x => x.ConfidenceScore).First())
+            .ToList();
+
+        var distinct = distinctByUrl
+            .GroupBy(m =>
+            {
+                var sku = m.ProductSku?.Trim();
+                return !string.IsNullOrWhiteSpace(sku) && !sku.Equals("N/A", StringComparison.OrdinalIgnoreCase)
+                    ? $"{m.StoreConfigId:N}:{sku.ToUpperInvariant()}"
+                    : m.ProductUrl.ToLowerInvariant();
+            }, StringComparer.OrdinalIgnoreCase)
             .Select(g => g.OrderBy(x => x.StorePriority).ThenByDescending(x => x.ConfidenceScore).First())
             .ToList();
 
@@ -786,9 +1670,12 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
         if (strategy is SecondaryMatchStrategy.BestQuality or SecondaryMatchStrategy.Both)
         {
             var bestQuality = distinct
-                .Where(m => !usedUrls.Contains(m.ProductUrl) && m.Price >= primary.Price)
-                .OrderByDescending(m => m.Price)
+                .Where(m => !usedUrls.Contains(m.ProductUrl)
+                            && (string.Equals(m.MatchCategory, "BestQuality", StringComparison.OrdinalIgnoreCase)
+                                || m.Price >= primary.Price))
+                .OrderByDescending(m => string.Equals(m.MatchCategory, "BestQuality", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
                 .ThenByDescending(m => m.ConfidenceScore)
+                .ThenByDescending(m => m.Price)
                 .FirstOrDefault();
 
             if (bestQuality is not null)
@@ -801,9 +1688,21 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
         return results;
     }
 
-    private async Task<(string Text, IReadOnlyList<GroundedWebSource> GroundedSources, IReadOnlyList<string> SearchQueries)> CallGeminiGroundedSearchAsync(
+    private sealed record GeminiGroundedSearchResponse(
+        string Text,
+        IReadOnlyList<GroundedWebSource> GroundedSources,
+        IReadOnlyList<string> SearchQueries,
+        GeminiTokenUsage Usage);
+
+    private async Task<GeminiGroundedSearchResponse> CallGeminiGroundedSearchAsync(
         AiProductLookupRequest request,
         string prompt,
+        string? systemInstruction,
+        bool includePhoto,
+        object? responseSchema,
+        double temperature,
+        bool legacyThinkingMatch,
+        bool useUrlContext,
         CancellationToken cancellationToken)
     {
         using var client = _httpClientFactory.CreateClient("AiProviders");
@@ -813,7 +1712,7 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
         var url = $"{baseUrl}/v1beta/models/{Uri.EscapeDataString(request.Provider.ModelName)}:generateContent";
 
         var parts = new List<object> { new { text = prompt } };
-        if (request.PhotoBytes is { Length: > 0 } && !string.IsNullOrWhiteSpace(request.PhotoContentType))
+        if (includePhoto && request.PhotoBytes is { Length: > 0 } && !string.IsNullOrWhiteSpace(request.PhotoContentType))
         {
             parts.Add(new
             {
@@ -825,40 +1724,48 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
             });
         }
 
+        var tools = new List<object> { new { google_search = new { } } };
+        if (useUrlContext)
+        {
+            tools.Add(new { url_context = new { } });
+        }
+
+        var jsonMode = responseSchema is not null;
         var generationConfig = BuildGeminiGenerationConfig(
             request.Provider.ModelName,
-            temperature: 0.2,
-            jsonMode: false,
-            minimalThinking: false);
+            temperature: temperature,
+            jsonMode: jsonMode,
+            minimalThinking: false,
+            legacyThinkingMatch: legacyThinkingMatch,
+            responseSchema: responseSchema,
+            maxOutputTokens: legacyThinkingMatch ? null : _options.MaxOutputTokens);
 
-        var (statusCode, rawBody) = await SendGeminiRequestAsync(
+        var fallbackConfig = new Dictionary<string, object> { ["temperature"] = temperature };
+        if (jsonMode)
+        {
+            fallbackConfig["responseMimeType"] = "application/json";
+            if (responseSchema is not null)
+            {
+                fallbackConfig["responseSchema"] = responseSchema;
+            }
+        }
+
+        if (!legacyThinkingMatch && _options.MaxOutputTokens > 0)
+        {
+            fallbackConfig["maxOutputTokens"] = _options.MaxOutputTokens;
+        }
+
+        var (statusCode, rawBody) = await SendGeminiWithThinkingFallbackAsync(
             client,
             url,
             request.Provider.ApiKey,
-            new
-            {
-                contents = new[] { new { role = "user", parts } },
-                tools = new object[] { new { google_search = new { } } },
-                generationConfig,
-            },
+            systemInstruction,
+            parts,
+            tools,
+            generationConfig,
+            fallbackConfig,
+            request.Provider.ModelName,
             cancellationToken);
-
-        // If a model does not accept thinkingConfig, retry cleanly without it.
-        if (statusCode == HttpStatusCode.BadRequest && rawBody.Contains("thinking", StringComparison.OrdinalIgnoreCase))
-        {
-            _logger.LogInformation("Model {Model} rejected thinkingConfig; retrying without thinkingConfig.", request.Provider.ModelName);
-            (statusCode, rawBody) = await SendGeminiRequestAsync(
-                client,
-                url,
-                request.Provider.ApiKey,
-                new
-                {
-                    contents = new[] { new { role = "user", parts } },
-                    tools = new object[] { new { google_search = new { } } },
-                    generationConfig = new { temperature = 0.2 },
-                },
-                cancellationToken);
-        }
 
         if ((int)statusCode < 200 || (int)statusCode >= 300)
         {
@@ -867,9 +1774,10 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
         }
 
         using var doc = JsonDocument.Parse(rawBody);
+        var usage = ExtractTokenUsage(doc.RootElement);
         if (!doc.RootElement.TryGetProperty("candidates", out var candidates) || candidates.GetArrayLength() == 0)
         {
-            return (string.Empty, Array.Empty<GroundedWebSource>(), Array.Empty<string>());
+            return new GeminiGroundedSearchResponse(string.Empty, Array.Empty<GroundedWebSource>(), Array.Empty<string>(), usage);
         }
 
         var firstCandidate = candidates[0];
@@ -877,12 +1785,15 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
         var rawChunks = ExtractRawGroundingChunks(firstCandidate);
         var queries = ExtractWebSearchQueries(firstCandidate);
         var resolvedSources = await ResolveGroundingRedirectsAsync(rawChunks, cancellationToken);
-        return (text, resolvedSources, queries);
+        return new GeminiGroundedSearchResponse(text, resolvedSources, queries, usage);
     }
 
-    private async Task<string> CallGeminiStructuredJsonAsync(
+    private async Task<(string Text, GeminiTokenUsage Usage)> CallGeminiStructuredJsonAsync(
         AiProductLookupRequest request,
         string prompt,
+        string? systemInstruction,
+        object? responseSchema,
+        bool legacyThinkingMatch,
         CancellationToken cancellationToken)
     {
         using var client = _httpClientFactory.CreateClient("AiProviders");
@@ -895,32 +1806,32 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
             request.Provider.ModelName,
             temperature: 0.0,
             jsonMode: true,
-            minimalThinking: true);
+            minimalThinking: true,
+            legacyThinkingMatch: legacyThinkingMatch,
+            responseSchema: responseSchema,
+            maxOutputTokens: legacyThinkingMatch ? null : _options.MaxOutputTokens);
 
-        var (statusCode, rawBody) = await SendGeminiRequestAsync(
+        var fallbackConfig = new Dictionary<string, object>
+        {
+            ["responseMimeType"] = "application/json",
+            ["temperature"] = 0.0,
+        };
+        if (responseSchema is not null)
+        {
+            fallbackConfig["responseSchema"] = responseSchema;
+        }
+
+        var (statusCode, rawBody) = await SendGeminiWithThinkingFallbackAsync(
             client,
             url,
             request.Provider.ApiKey,
-            new
-            {
-                contents = new[] { new { role = "user", parts = new[] { new { text = prompt } } } },
-                generationConfig,
-            },
+            systemInstruction,
+            parts: new List<object> { new { text = prompt } },
+            tools: null,
+            generationConfig,
+            fallbackConfig,
+            request.Provider.ModelName,
             cancellationToken);
-
-        if (statusCode == HttpStatusCode.BadRequest && rawBody.Contains("thinking", StringComparison.OrdinalIgnoreCase))
-        {
-            (statusCode, rawBody) = await SendGeminiRequestAsync(
-                client,
-                url,
-                request.Provider.ApiKey,
-                new
-                {
-                    contents = new[] { new { role = "user", parts = new[] { new { text = prompt } } } },
-                    generationConfig = new { responseMimeType = "application/json", temperature = 0.0 },
-                },
-                cancellationToken);
-        }
 
         if ((int)statusCode < 200 || (int)statusCode >= 300)
         {
@@ -929,12 +1840,79 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
         }
 
         using var doc = JsonDocument.Parse(rawBody);
+        var usage = ExtractTokenUsage(doc.RootElement);
         if (!doc.RootElement.TryGetProperty("candidates", out var candidates) || candidates.GetArrayLength() == 0)
         {
-            return "{}";
+            return ("{}", usage);
         }
 
-        return ExtractCandidateText(candidates[0]);
+        return (ExtractCandidateText(candidates[0]), usage);
+    }
+
+    private async Task<(HttpStatusCode StatusCode, string RawBody)> SendGeminiWithThinkingFallbackAsync(
+        HttpClient client,
+        string url,
+        string apiKey,
+        string? systemInstruction,
+        List<object> parts,
+        List<object>? tools,
+        Dictionary<string, object> generationConfig,
+        Dictionary<string, object> fallbackConfig,
+        string modelName,
+        CancellationToken cancellationToken)
+    {
+        var payload = BuildGeminiRequestPayload(systemInstruction, parts, tools, generationConfig);
+        var (statusCode, rawBody) = await SendGeminiRequestAsync(client, url, apiKey, payload, cancellationToken);
+
+        if (statusCode == HttpStatusCode.BadRequest && rawBody.Contains("thinking", StringComparison.OrdinalIgnoreCase))
+        {
+            // Some models accept thinkingBudget instead of thinkingLevel (e.g. 2.5 series or custom aliases)
+            if (generationConfig.TryGetValue("thinkingConfig", out var tc)
+                && tc.ToString()!.Contains("thinkingLevel", StringComparison.OrdinalIgnoreCase))
+            {
+                var budgetConfig = new Dictionary<string, object>(fallbackConfig)
+                {
+                    ["thinkingConfig"] = new { thinkingBudget = MapLevelToBudget(_options.GeminiThinkingLevel) },
+                };
+                var budgetPayload = BuildGeminiRequestPayload(systemInstruction, parts, tools, budgetConfig);
+                (statusCode, rawBody) = await SendGeminiRequestAsync(client, url, apiKey, budgetPayload, cancellationToken);
+                if (statusCode != HttpStatusCode.BadRequest || !rawBody.Contains("thinking", StringComparison.OrdinalIgnoreCase))
+                {
+                    return (statusCode, rawBody);
+                }
+            }
+
+            _logger.LogInformation("Model {Model} rejected thinkingConfig; retrying without thinkingConfig.", modelName);
+            var cleanPayload = BuildGeminiRequestPayload(systemInstruction, parts, tools, fallbackConfig);
+            (statusCode, rawBody) = await SendGeminiRequestAsync(client, url, apiKey, cleanPayload, cancellationToken);
+        }
+
+        return (statusCode, rawBody);
+    }
+
+    private static Dictionary<string, object> BuildGeminiRequestPayload(
+        string? systemInstruction,
+        List<object> parts,
+        List<object>? tools,
+        Dictionary<string, object> generationConfig)
+    {
+        var payload = new Dictionary<string, object>
+        {
+            ["contents"] = new[] { new { role = "user", parts } },
+            ["generationConfig"] = generationConfig,
+        };
+
+        if (!string.IsNullOrWhiteSpace(systemInstruction))
+        {
+            payload["systemInstruction"] = new { parts = new[] { new { text = systemInstruction } } };
+        }
+
+        if (tools is { Count: > 0 })
+        {
+            payload["tools"] = tools;
+        }
+
+        return payload;
     }
 
     private static async Task<(HttpStatusCode StatusCode, string RawBody)> SendGeminiRequestAsync(
@@ -955,11 +1933,14 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
         return (res.StatusCode, rawBody);
     }
 
-    private static Dictionary<string, object> BuildGeminiGenerationConfig(
+    private Dictionary<string, object> BuildGeminiGenerationConfig(
         string modelName,
         double temperature,
         bool jsonMode,
-        bool minimalThinking)
+        bool minimalThinking,
+        bool legacyThinkingMatch,
+        object? responseSchema = null,
+        int? maxOutputTokens = null)
     {
         var config = new Dictionary<string, object>
         {
@@ -969,21 +1950,71 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
         if (jsonMode)
         {
             config["responseMimeType"] = "application/json";
+            if (responseSchema is not null)
+            {
+                config["responseSchema"] = responseSchema;
+            }
         }
 
-        // Gemini 3.x / 2.5 Flash models default to high thinking effort which can take 45-60s+ per tool call.
-        // Dialing thinking down matches the Gemini app's fast interactive latency (seconds instead of 60s timeouts).
-        var lower = modelName.ToLowerInvariant();
-        if (lower.Contains("gemini-3") || lower.Contains("gemini-4"))
+        if (maxOutputTokens is > 0)
         {
-            config["thinkingConfig"] = new { thinkingLevel = "LOW" };
+            config["maxOutputTokens"] = maxOutputTokens.Value;
         }
-        else if (lower.Contains("gemini-2.5"))
+
+        var lower = modelName.ToLowerInvariant();
+        if (legacyThinkingMatch)
         {
-            config["thinkingConfig"] = new { thinkingBudget = minimalThinking ? 0 : 1024 };
+            if (lower.Contains("gemini-3") || lower.Contains("gemini-4"))
+            {
+                config["thinkingConfig"] = new { thinkingLevel = "LOW" };
+            }
+            else if (lower.Contains("gemini-2.5"))
+            {
+                config["thinkingConfig"] = new { thinkingBudget = minimalThinking ? 0 : 1024 };
+            }
+
+            return config;
+        }
+
+        var desiredLevel = (minimalThinking ? _options.GeminiExtractThinkingLevel : _options.GeminiThinkingLevel)?.Trim().ToUpperInvariant();
+        if (string.IsNullOrWhiteSpace(desiredLevel))
+        {
+            return config;
+        }
+
+        if (lower.Contains("gemini-2.5"))
+        {
+            config["thinkingConfig"] = new { thinkingBudget = MapLevelToBudget(desiredLevel) };
+        }
+        else if (!lower.Contains("gemini-1.5") && !lower.Contains("gemini-2.0"))
+        {
+            // Applies cleanly to gemini-3*, gemini-4*, gemini-helium*, and future thinking models
+            config["thinkingConfig"] = new { thinkingLevel = desiredLevel };
         }
 
         return config;
+    }
+
+    private static int MapLevelToBudget(string? level) => (level?.Trim().ToUpperInvariant()) switch
+    {
+        "MINIMAL" or "NONE" or "OFF" => 0,
+        "LOW" => 512,
+        "MEDIUM" => 1024,
+        "HIGH" => 2048,
+        _ => 512,
+    };
+
+    private static GeminiTokenUsage ExtractTokenUsage(JsonElement root)
+    {
+        if (!root.TryGetProperty("usageMetadata", out var meta) || meta.ValueKind != JsonValueKind.Object)
+        {
+            return new GeminiTokenUsage(0, 0, 0);
+        }
+
+        var prompt = meta.TryGetProperty("promptTokenCount", out var p) && p.TryGetInt32(out var pv) ? pv : 0;
+        var thoughts = meta.TryGetProperty("thoughtsTokenCount", out var t) && t.TryGetInt32(out var tv) ? tv : 0;
+        var output = meta.TryGetProperty("candidatesTokenCount", out var c) && c.TryGetInt32(out var cv) ? cv : 0;
+        return new GeminiTokenUsage(prompt, thoughts, output);
     }
 
     private static string ExtractCandidateText(JsonElement candidate)
@@ -1454,6 +2485,12 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
     [GeneratedRegex(@"\d{4,10}")]
     private static partial Regex ProductIdRegex();
 
+    [GeneratedRegex(@"/(?:producto|product|p|item)/(?<id>\d{4,10})(?:/|$|\.)", RegexOptions.IgnoreCase)]
+    private static partial Regex UrlProductIdRegex();
+
+    [GeneratedRegex(@"/(?<id>\d{4,10})(?:\.html?)?$", RegexOptions.IgnoreCase)]
+    private static partial Regex TrailingPathIdRegex();
+
     [GeneratedRegex(@"https?://[^\s<>""'\)\]]+", RegexOptions.IgnoreCase)]
     private static partial Regex UrlInTextRegex();
 
@@ -1715,6 +2752,8 @@ public sealed partial class AiProductLookupRouter : IAiProductLookupClient, IAiP
         public string? ProductUrl { get; set; }
         public decimal Price { get; set; }
         public string? CurrencyCode { get; set; }
+        public int? PackQuantity { get; set; }
+        public bool? FormFactorMatches { get; set; }
         public string? MatchCategory { get; set; }
         public decimal ConfidenceScore { get; set; }
         public string? AiReasoning { get; set; }

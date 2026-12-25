@@ -72,10 +72,29 @@ public sealed record AiProductMatchCandidate(
     decimal ConfidenceScore,
     string AiReasoning);
 
+public sealed record AiLookupDiagnostics(
+    string PipelineMode,
+    string ModelName,
+    long VisionMs,
+    long SearchMs,
+    long ExtractMs,
+    long VerifyMs,
+    long TotalMs,
+    int PromptTokens,
+    int ThoughtTokens,
+    int OutputTokens,
+    int SearchQueriesCount,
+    int GroundedChunksCount,
+    int StoresSearchedCount,
+    int LivePriceVerifiedCount,
+    int ImageBytesSent,
+    IReadOnlyList<string> SearchQueries);
+
 public sealed record AiProductLookupResult(
     bool Success,
     IReadOnlyList<AiProductMatchCandidate> Matches,
-    string? ErrorMessage = null);
+    string? ErrorMessage = null,
+    AiLookupDiagnostics? Diagnostics = null);
 
 public sealed record StorePurchaseRequest(
     StoreCredentialsSnapshot Store,
